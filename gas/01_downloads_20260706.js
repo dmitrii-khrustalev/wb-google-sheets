@@ -1186,7 +1186,8 @@ function getAdvertCampaigns(token) {
               allCampaigns.push({
                 id: group.advert_list[j].advertId,
                 status: group.status,
-                type: group.type
+                type: group.type,
+                changeTime: group.advert_list[j].changeTime || ''
               });
             }
           }
@@ -1200,6 +1201,125 @@ function getAdvertCampaigns(token) {
     Logger.log('Ошибка получения кампаний: ' + error.toString());
   }
   return [];
+}
+
+/** Активные и на паузе — всегда. Завершённые — только если менялись в загружаемом периоде. */
+function adsCampaignsForPeriod_(campaigns, dateFrom) {
+  var out = [];
+  var seen = {};
+  var i, c, changed, id;
+  for (i = 0; i < campaigns.length; i++) {
+    c = campaigns[i];
+    if (!c || c.id == null || c.id === '') continue;
+    id = String(c.id);
+    if (seen[id]) continue;
+    if (c.status === 9 || c.status === 11) {
+      seen[id] = true;
+      out.push(c.id);
+      continue;
+    }
+    changed = c.changeTime ? adsDateKey_(c.changeTime) : '';
+    if (!changed || changed >= dateFrom) {
+      seen[id] = true;
+      out.push(c.id);
+    }
+  }
+  return out;
+}
+
+/** fullstats пачками: один общий список id раздувает URL и висит до конца лимита запуска. */
+function adsFetchFullstats_(token, campaignIds, dateFrom, dateTo) {
+  var all = [];
+  var batchSize = 50;
+  var b, slice, ids, url, response, code, text, data, attempt, j;
+  for (b = 0; b < campaignIds.length; b += batchSize) {
+    slice = campaignIds.slice(b, b + batchSize);
+    ids = slice.join(',');
+    url = 'https://advert-api.wildberries.ru/adv/v3/fullstats?ids=' + ids +
+      '&beginDate=' + dateFrom + '&endDate=' + dateTo;
+    code = 0;
+    text = '';
+    for (attempt = 0; attempt < 4; attempt++) {
+      response = UrlFetchApp.fetch(url, {
+        method: 'GET',
+        headers: { 'Authorization': token },
+        muteHttpExceptions: true
+      });
+      code = response.getResponseCode();
+      text = response.getContentText() || '';
+      if (code === 429) {
+        Logger.log('Реклама: 429, пауза, пачка ' + (Math.floor(b / batchSize) + 1));
+        Utilities.sleep(21000);
+        continue;
+      }
+      break;
+    }
+    if (code === 400 || code === 204) {
+      Logger.log('Реклама: HTTP ' + code + ' пачка ' + (Math.floor(b / batchSize) + 1) + ' ' + text.substring(0, 180));
+    } else if (code !== 200) {
+      throw new Error('Реклама HTTP ' + code + ' ' + text.substring(0, 180));
+    } else if (text) {
+      try { data = JSON.parse(text); } catch (eJson) { data = []; }
+      if (Object.prototype.toString.call(data) === '[object Array]') {
+        for (j = 0; j < data.length; j++) all.push(data[j]);
+      }
+    }
+    if (b + batchSize < campaignIds.length) Utilities.sleep(20000);
+  }
+  return all;
+}
+
+/**
+ * Ключи дублей только за dateFrom..dateTo.
+ * Лист дописывается по дням, поэтому читается нижний кусок четырёх колонок ключа, не вся история.
+ */
+function adsKeysForPeriod_(sheet, dateFrom, dateTo) {
+  var keys = {};
+  if (!sheet || sheet.getLastRow() < 2) return keys;
+  var lastCol = Math.max(1, sheet.getLastColumn());
+  var headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+  var idIdx = typeof wbColIdx_ === 'function' ? wbColIdx_(headers, ['advertId', 'ID кампании']) : headers.indexOf('ID кампании');
+  var dateIdx = typeof wbColIdx_ === 'function' ? wbColIdx_(headers, ['Дата статы', 'date']) : headers.indexOf('Дата статы');
+  var nmIdx = typeof wbColIdx_ === 'function' ? wbColIdx_(headers, ['nmId', 'Артикул WB']) : headers.indexOf('Артикул WB');
+  var appIdx = typeof wbColIdx_ === 'function' ? wbColIdx_(headers, ['appType', 'Площадка']) : headers.indexOf('Площадка');
+  if (idIdx < 0 || dateIdx < 0) {
+    Logger.log('Реклама: нет колонок ключа, дубли периода не сверялись');
+    return keys;
+  }
+  var lastRow = sheet.getLastRow();
+  var bottom = adsDateKey_(sheet.getRange(lastRow, dateIdx + 1).getValue());
+  if (bottom && bottom < dateFrom) return keys;
+
+  var chunk = 2000;
+  var end = lastRow;
+  var guard = 0;
+  while (end >= 2 && guard < 40) {
+    guard++;
+    var start = Math.max(2, end - chunk + 1);
+    var n = end - start + 1;
+    var dates = sheet.getRange(start, dateIdx + 1, n, 1).getValues();
+    var oldest = '';
+    var hasInRange = false;
+    var i, dk;
+    for (i = 0; i < n; i++) {
+      dk = adsDateKey_(dates[i][0]);
+      if (dk && (!oldest || dk < oldest)) oldest = dk;
+      if (dk && dk >= dateFrom && dk <= dateTo) hasInRange = true;
+    }
+    if (hasInRange) {
+      var idVals = sheet.getRange(start, idIdx + 1, n, 1).getValues();
+      var nmVals = nmIdx >= 0 ? sheet.getRange(start, nmIdx + 1, n, 1).getValues() : null;
+      var appVals = appIdx >= 0 ? sheet.getRange(start, appIdx + 1, n, 1).getValues() : null;
+      for (i = 0; i < n; i++) {
+        dk = adsDateKey_(dates[i][0]);
+        if (!dk || dk < dateFrom || dk > dateTo) continue;
+        keys[idVals[i][0] + '|' + dk + '|' + (nmVals ? (nmVals[i][0] || '') : '') + '|' + (appVals ? (appVals[i][0] || '') : '')] = true;
+      }
+    }
+    if (oldest && oldest < dateFrom) break;
+    end = start - 1;
+  }
+  return keys;
 }
 
 // ============================================
@@ -1228,17 +1348,13 @@ function loadAdvExpenses(token, dateFrom, dateTo) {
     return;
   }
   
-  // Загружаем данные
-  var campaignIds = campaigns.map(function(c) { return c.id; }).join(',');
-  var url = 'https://advert-api.wildberries.ru/adv/v3/fullstats?ids=' + campaignIds + '&beginDate=' + dateFrom + '&endDate=' + dateTo;
-  var response = UrlFetchApp.fetch(url, { method: 'GET', headers: { 'Authorization': token }, muteHttpExceptions: true });
-  
-  if (response.getResponseCode() !== 200) {
-    if (!isRunningFromTrigger()) SpreadsheetApp.getUi().alert('Ошибка API: ' + response.getResponseCode());
+  var campaignIds = adsCampaignsForPeriod_(campaigns, dateFrom);
+  if (!campaignIds.length) {
+    Logger.log('Реклама: нет кампаний за период');
     return;
   }
-  
-  var data = JSON.parse(response.getContentText());
+  Logger.log('Реклама: кампаний к запросу ' + campaignIds.length + ' из ' + campaigns.length);
+  var data = adsFetchFullstats_(token, campaignIds, dateFrom, dateTo);
   
   // Функция для преобразования ISO даты в формат DD.MM.YYYY
   function formatDate(isoDateString) {
@@ -1399,33 +1515,14 @@ function loadAdvExpenses(token, dateFrom, dateTo) {
   // ============================================
   var sheetName = 'Рекламные_расходы';
   var sheet = ss.getSheetByName(sheetName);
-  var existingKeys = {};
+  var existingKeys = sheet ? adsKeysForPeriod_(sheet, dateFrom, dateTo) : {};
   
   if (!sheet) {
     sheet = ss.insertSheet(sheetName);
-    var headers = Object.keys(finalStats[0]);
-    sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
-    sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold');
+    var headersNew = Object.keys(finalStats[0]);
+    sheet.getRange(1, 1, 1, headersNew.length).setValues([headersNew]);
+    sheet.getRange(1, 1, 1, headersNew.length).setFontWeight('bold');
     sheet.setFrozenRows(1);
-  } else {
-    // Собираем существующие ключи для избежания дублей (используем исходные ISO даты из API)
-    var lastRow = sheet.getLastRow();
-    if (lastRow > 1) {
-      var sheetHeaders = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
-      var id1Idx = typeof wbColIdx_ === 'function' ? wbColIdx_(sheetHeaders, ['advertId']) : sheetHeaders.indexOf('advertId');
-      var id2Idx = typeof wbColIdx_ === 'function' ? wbColIdx_(sheetHeaders, ['date', 'Дата статы']) : sheetHeaders.indexOf('date');
-      var id3Idx = typeof wbColIdx_ === 'function' ? wbColIdx_(sheetHeaders, ['nmId']) : sheetHeaders.indexOf('nmId');
-      var id4Idx = typeof wbColIdx_ === 'function' ? wbColIdx_(sheetHeaders, ['appType']) : sheetHeaders.indexOf('appType');
-      
-      if (id1Idx !== -1 && id2Idx !== -1) {
-        var existingData = sheet.getRange(2, 1, lastRow - 1, sheet.getLastColumn()).getValues();
-        for (var i = 0; i < existingData.length; i++) {
-          var row = existingData[i];
-          var key = row[id1Idx] + '|' + adsDateKey_(row[id2Idx]) + '|' + (row[id3Idx] || '') + '|' + (row[id4Idx] || '');
-          existingKeys[key] = true;
-        }
-      }
-    }
   }
   
   // Фильтруем новые записи (используем исходные ISO даты для сравнения)
@@ -1451,19 +1548,8 @@ function loadAdvExpenses(token, dateFrom, dateTo) {
     return;
   }
   
-  // Находим последнюю реальную строку
-  var lastRow = sheet.getLastRow();
-  var realLastRow = lastRow;
-  for (var i = lastRow; i >= 1; i--) {
-    var cellValue = sheet.getRange(i, 1, 1, 1).getValue();
-    if (cellValue !== '' && cellValue !== null && cellValue !== undefined) {
-      realLastRow = i;
-      break;
-    }
-  }
-  
-  var startRow = realLastRow + 1;
-  var headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+  var startRow = sheet.getLastRow() + 1;
+  var headers = sheet.getRange(1, 1, 1, Math.max(1, sheet.getLastColumn())).getValues()[0];
   if (!headers || !headers.length || !headers[0]) {
     headers = Object.keys(newStats[0]);
     sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
@@ -1476,10 +1562,9 @@ function loadAdvExpenses(token, dateFrom, dateTo) {
   
   sheet.getRange(startRow, 1, rows.length, headers.length).setValues(rows);
   
-  // Форматируем столбец "Расходы рекламы" как число
   var expenseColIndex = headers.indexOf('Расходы рекламы') + 1;
-  if (expenseColIndex > 0 && sheet.getLastRow() > 1) {
-    sheet.getRange(2, expenseColIndex, sheet.getLastRow() - 1, 1).setNumberFormat("#,##0.00");
+  if (expenseColIndex > 0) {
+    sheet.getRange(startRow, expenseColIndex, rows.length, 1).setNumberFormat("#,##0.00");
   }
   
   if (!isRunningFromTrigger()) {
@@ -1498,9 +1583,10 @@ function adsFillEmptyNames_(sheet, nmIdToName) {
   var nameIdx = typeof wbColIdx_ === 'function' ? wbColIdx_(headers, ['Название', 'name']) : headers.indexOf('Название');
   var nmIdx = typeof wbColIdx_ === 'function' ? wbColIdx_(headers, ['Артикул WB', 'nmId']) : headers.indexOf('Артикул WB');
   if (nameIdx < 0 || nmIdx < 0) return 0;
-  var n = sheet.getLastRow() - 1;
-  var names = sheet.getRange(2, nameIdx + 1, n, 1).getValues();
-  var nms = sheet.getRange(2, nmIdx + 1, n, 1).getValues();
+  var from = Math.max(2, sheet.getLastRow() - 1999);
+  var n = sheet.getLastRow() - from + 1;
+  var names = sheet.getRange(from, nameIdx + 1, n, 1).getValues();
+  var nms = sheet.getRange(from, nmIdx + 1, n, 1).getValues();
   var changed = false;
   var count = 0;
   var i, nm, title;
@@ -1513,7 +1599,7 @@ function adsFillEmptyNames_(sheet, nmIdToName) {
     changed = true;
     count++;
   }
-  if (changed) sheet.getRange(2, nameIdx + 1, n, 1).setValues(names);
+  if (changed) sheet.getRange(from, nameIdx + 1, n, 1).setValues(names);
   return count;
 }
 
@@ -1758,7 +1844,8 @@ function saveProductsWithPricesToSheet(products, priceMap) {
   
   if (rows.length > 0) {
     sheet.getRange(2, 1, rows.length, headers.length).setValues(rows);
-    sheet.autoResizeColumns(1, headers.length);
+    var morningProducts = typeof morningChainOn_ === 'function' && morningChainOn_();
+    if (!morningProducts && rows.length <= 500) sheet.autoResizeColumns(1, headers.length);
     
     // Форматируем колонки с ценами как валюту
     var priceColumns = ['Цена, ₽', 'Цена со скидкой, ₽', 'Цена WB Клуба, ₽'];
@@ -3223,7 +3310,8 @@ function stocksSafeFreezeRows_(sheet, rows) {
   var frozenCols = sheet.getFrozenColumns();
   if (frozenCols > 0 && frozenCols >= sheet.getMaxColumns()) sheet.setFrozenColumns(0);
   var want = rows > 0 ? rows : 0;
-  if (want > 0 && sheet.getMaxRows() > want) sheet.setFrozenRows(want);
+  var lastRow = sheet.getLastRow();
+  if (want > 0 && lastRow > want) sheet.setFrozenRows(want);
   else if (sheet.getFrozenRows() > 0) sheet.setFrozenRows(0);
 }
 
@@ -3231,46 +3319,106 @@ function stocksSafeFreezeRows_(sheet, rows) {
 function stocksDeleteRows_(sheet, start, count) {
   if (!sheet || count < 1 || start < 1) return;
   var frozen = sheet.getFrozenRows();
-  var deleteAllUnfrozen = frozen > 0 && start <= frozen + 1 && (start + count - 1) >= sheet.getMaxRows();
+  var lastRow = sheet.getLastRow();
+  // Удаляем все строки с данными под шапкой — без открепления Google Sheets бросает ошибку.
+  var deleteAllUnfrozen = frozen > 0 && start <= frozen + 1 && lastRow > frozen && (start + count - 1) >= lastRow;
   if (deleteAllUnfrozen) sheet.setFrozenRows(0);
   sheet.deleteRows(start, count);
   if (deleteAllUnfrozen) stocksSafeFreezeRows_(sheet, frozen);
 }
 
-/** Снимает с листа «Остатки» все строки выбранной даты (обычно сегодняшний снимок). */
+/**
+ * Снимает строки одного дня.
+ * День, которого ещё нет, — это одна ячейка внизу листа.
+ * Повтор сегодняшнего снимка удаляет только нижний блок этой даты, кусками по колонке «Дата».
+ * Остальные колонки не читаются и не переписываются.
+ */
 function stocksRemoveDate_(sheet, headers, dateStr) {
   if (!sheet || !dateStr || sheet.getLastRow() < 2) return 0;
-  var dateCol = 0;
+  var dateCol = 1;
   if (headers && headers.length) {
     var di = headers.indexOf('Дата');
-    if (di >= 0) dateCol = di;
+    if (di >= 0) dateCol = di + 1;
   }
+  var norm = sheetDayKey_(dateStr) || String(dateStr).substring(0, 10);
+  return sheetRemoveDay_(sheet, dateCol, norm);
+}
+
+function sheetRemoveDay_(sheet, dateCol, dateStr) {
   var lastRow = sheet.getLastRow();
-  var lastCol = sheet.getLastColumn();
-  var oldDates = sheet.getRange(2, dateCol + 1, lastRow - 1, 1).getValues();
-  var firstDrop = -1;
-  var mixed = false;
-  var i;
-  for (i = 0; i < oldDates.length; i++) {
-    var key = sheetDayKey_(oldDates[i][0]);
-    var same = key === dateStr;
-    if (same && firstDrop < 0) firstDrop = i;
-    if (!same && firstDrop >= 0) mixed = true;
+  if (lastRow < 2 || !dateStr) return 0;
+  var bottom = sheetDayKey_(sheet.getRange(lastRow, dateCol).getValue());
+  if (bottom === dateStr) {
+    var start = sheetDayRunStart_(sheet, dateCol, dateStr, lastRow);
+    if (start >= 2 && start <= lastRow) return sheetDeleteRowRun_(sheet, start, lastRow - start + 1);
   }
-  if (firstDrop < 0) return 0;
-  if (!mixed) {
-    stocksDeleteRows_(sheet, 2 + firstDrop, oldDates.length - firstDrop);
-    return oldDates.length - firstDrop;
+  if (bottom && bottom < dateStr) return 0;
+  return sheetRemoveDayScattered_(sheet, dateCol, dateStr, lastRow);
+}
+
+/** Первая строка сплошного нижнего блока dateStr. Читается только колонка даты. */
+function sheetDayRunStart_(sheet, dateCol, dateStr, lastRow) {
+  var chunk = 4000;
+  var end = lastRow;
+  while (end >= 2) {
+    var start = Math.max(2, end - chunk + 1);
+    var n = end - start + 1;
+    var values = sheet.getRange(start, dateCol, n, 1).getValues();
+    var i;
+    for (i = n - 1; i >= 0; i--) {
+      if (sheetDayKey_(values[i][0]) !== dateStr) return start + i + 1;
+    }
+    if (start === 2) return 2;
+    end = start - 1;
   }
-  var all = sheet.getRange(2, 1, lastRow - 1, lastCol).getValues();
-  var kept = [];
-  for (i = 0; i < all.length; i++) {
-    var k = sheetDayKey_(all[i][dateCol]);
-    if (k !== dateStr) kept.push(all[i]);
+  return 2;
+}
+
+function sheetDeleteRowRun_(sheet, start, count) {
+  var left = count;
+  var removed = count;
+  while (left > 0) {
+    var n = Math.min(5000, left);
+    stocksDeleteRows_(sheet, start + left - n, n);
+    left -= n;
   }
-  sheet.getRange(2, 1, lastRow - 1, lastCol).clearContent();
-  if (kept.length) sheet.getRange(2, 1, kept.length, lastCol).setValues(kept);
-  return all.length - kept.length;
+  return removed;
+}
+
+/** День не нижним блоком: колонка даты кусками, удаление диапазонов снизу вверх. */
+function sheetRemoveDayScattered_(sheet, dateCol, dateStr, lastRow) {
+  var chunk = 4000;
+  var end = lastRow;
+  var ranges = [];
+  while (end >= 2) {
+    var start = Math.max(2, end - chunk + 1);
+    var n = end - start + 1;
+    var values = sheet.getRange(start, dateCol, n, 1).getValues();
+    var i;
+    var runEnd = -1;
+    var allOlder = true;
+    var key;
+    for (i = n - 1; i >= 0; i--) {
+      key = sheetDayKey_(values[i][0]);
+      if (!(key && key < dateStr)) allOlder = false;
+      if (key === dateStr) {
+        if (runEnd < 0) runEnd = start + i;
+      } else if (runEnd >= 0) {
+        ranges.push({ start: start + i + 1, count: runEnd - (start + i) });
+        runEnd = -1;
+      }
+    }
+    if (runEnd >= 0) ranges.push({ start: start, count: runEnd - start + 1 });
+    if (allOlder) break;
+    end = start - 1;
+  }
+  ranges.sort(function(a, b) { return b.start - a.start; });
+  var removed = 0;
+  var r;
+  for (r = 0; r < ranges.length; r++) {
+    removed += sheetDeleteRowRun_(sheet, ranges[r].start, ranges[r].count);
+  }
+  return removed;
 }
 
 // Сохранение в лист "Остатки" (добавляем Регион и Веса)
@@ -3339,18 +3487,16 @@ function appendToStockSheetFull(rows) {
     sheet.getRange(startRow + i, 1, batch.length, 12).setValues(batch);
   }
   
-  // Форматируем колонки с весами
+  // Формат только новых строк. История уже оформлена.
   var weightColumnIndex = currentHeaders.indexOf('Вес, кг за 1 шт') + 1;
   var totalWeightColumnIndex = currentHeaders.indexOf('Общий вес, кг') + 1;
   if (weightColumnIndex > 0 && totalWeightColumnIndex > 0) {
-    var lastRowAfterAdd = sheet.getLastRow();
-    if (lastRowAfterAdd >= 2) {
-      sheet.getRange(2, weightColumnIndex, lastRowAfterAdd - 1, 1).setNumberFormat('0.000');
-      sheet.getRange(2, totalWeightColumnIndex, lastRowAfterAdd - 1, 1).setNumberFormat('0.00');
-    }
+    sheet.getRange(startRow, weightColumnIndex, newRows.length, 1).setNumberFormat('0.000');
+    sheet.getRange(startRow, totalWeightColumnIndex, newRows.length, 1).setNumberFormat('0.00');
   }
 
   wbPutSheetFilter_(sheet);
+  if (sheet.getLastRow() > 1) stocksSafeFreezeRows_(sheet, 1);
   return newRows.length;
 }
 
@@ -3359,10 +3505,12 @@ function getProductsDictionary() {
   var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Товары');
   var dict = {};
   if (!sheet) return dict;
+  var lastRow = sheet.getLastRow();
+  if (lastRow < 2) return dict;
   
   // Расширяем диапазон для получения большего количества колонок
   var lastCol = sheet.getLastColumn();
-  var data = sheet.getRange(2, 1, sheet.getLastRow() - 1, Math.min(6, lastCol)).getValues();
+  var data = sheet.getRange(2, 1, lastRow - 1, Math.min(6, lastCol)).getValues();
   for (var i = 0; i < data.length; i++) {
     var row = data[i];
     if (row[0]) {
@@ -3375,6 +3523,26 @@ function getProductsDictionary() {
     }
   }
   return dict;
+}
+
+function productByNm_(dict, nmId) {
+  if (!dict || nmId == null || nmId === '') return null;
+  if (dict[nmId]) return dict[nmId];
+  var asStr = String(nmId).trim();
+  if (asStr && dict[asStr]) return dict[asStr];
+  if (/^\d+$/.test(asStr)) {
+    var asNum = Number(asStr);
+    if (dict[asNum]) return dict[asNum];
+  }
+  return null;
+}
+
+/** Артикул продавца из ответа WB; если пустой — с листа «Товары» по nmID. */
+function supplyVendorCode_(raw, nmId, productsDict) {
+  var art = raw == null ? '' : String(raw).trim();
+  if (art) return art;
+  var product = productByNm_(productsDict, nmId);
+  return (product && product.vendorCode) ? String(product.vendorCode).trim() : '';
 }
 
 // Загрузка весов для остатков (аналогично поставкам)
@@ -4126,6 +4294,7 @@ function createUnifiedSuppliesSheet() {
   
   var regionMap = getRegionMapFromSheet();
   var weightsMap = loadWeightsMap();
+  var productsDict = getProductsDictionary();
   
   var unifiedSheet = ss.getSheetByName('Поставки');
   if (unifiedSheet) unifiedSheet.clear();
@@ -4176,10 +4345,11 @@ function createUnifiedSuppliesSheet() {
       for (var j = 0; j < goods.length; j++) {
         var g = goods[j];
         
-        var vendorCode = getValueByHeader(g, goodsHeaders, 'vendorCode');
-        if (vendorCode && typeof vendorCode === 'string') {
-          vendorCode = vendorCode.trim();
-        }
+        var vendorCode = supplyVendorCode_(
+          getValueByHeader(g, goodsHeaders, 'vendorCode'),
+          getValueByHeader(g, goodsHeaders, 'nmID'),
+          productsDict
+        );
         
         var weightPerUnit = 0;
         if (vendorCode && weightsMap[vendorCode.toString()]) {
@@ -4689,12 +4859,19 @@ function appendGoodsToSheetNoDuplicates(newGoods, replaceSupplyIds) {
   
   if (uniqueNew.length === 0 && (!replaceSupplyIds || !replaceSupplyIds.length)) return;
   
-  // Приводим к структуре существующих заголовков
+  var productsDict = getProductsDictionary();
   var rows = [];
   for (var i = 0; i < uniqueNew.length; i++) {
+    var gObj = uniqueNew[i];
+    var filledArt = supplyVendorCode_(
+      gObj.vendorCode || gObj.supplierArticle || gObj.sa_name,
+      gObj.nmID || gObj.nmId,
+      productsDict
+    );
+    if (filledArt) gObj.vendorCode = filledArt;
     var row = [];
     for (var j = 0; j < headers.length; j++) {
-      var val = typeof wbCell_ === 'function' ? wbCell_(uniqueNew[i], headers[j]) : uniqueNew[i][headers[j]];
+      var val = typeof wbCell_ === 'function' ? wbCell_(gObj, headers[j]) : gObj[headers[j]];
       row.push((val === null || val === undefined) ? '' : (typeof val === 'object' ? JSON.stringify(val) : val));
     }
     rows.push(row);
@@ -4747,6 +4924,7 @@ function rebuildUnifiedSheet() {
   
   var regionMap = getRegionMapFromSheet();
   var weightsMap = loadWeightsMap();
+  var productsDict = getProductsDictionary();
   
   var uniSh = ss.getSheetByName('Поставки');
   if (uniSh) uniSh.clear(); else uniSh = ss.insertSheet('Поставки');
@@ -4775,8 +4953,11 @@ function rebuildUnifiedSheet() {
     if (goods.length > 0) {
       for (var j=0; j<goods.length; j++) {
         var g = goods[j];
-        var art = getValueByHeader(g, goodsHdr, 'vendorCode');
-        if (art && typeof art === 'string') art = art.trim();
+        var art = supplyVendorCode_(
+          getValueByHeader(g, goodsHdr, 'vendorCode'),
+          getValueByHeader(g, goodsHdr, 'nmID'),
+          productsDict
+        );
         var artKey = art == null ? '' : String(art).trim();
         var w = weightsMap[artKey] || 0;
         var qty = getValueByHeader(g, goodsHdr, 'quantity') || 0;
@@ -5162,18 +5343,65 @@ function probeWarehouseRemains() {
   recordLkStocks();
 }
 
+function lkStocksHost_() {
+  return 'https://seller-analytics-api.wildberries.ru';
+}
+
+function lkStocksCreate_(token) {
+  var createUrl = lkStocksHost_() + '/api/v1/warehouse_remains'
+    + '?locale=ru&groupByNm=true&groupBySa=true&groupBySize=true';
+  var created = wrFetchJson_(token, createUrl);
+  Logger.log('Остатки ЛК create HTTP ' + created.code + ' ' + String(created.text || '').substring(0, 300));
+  return created;
+}
+
+function lkStocksTaskId_(created) {
+  var taskId = created && created.data && created.data.data && created.data.data.taskId;
+  if (!taskId && created && created.data && created.data.taskId) taskId = created.data.taskId;
+  return taskId ? String(taskId) : '';
+}
+
+function lkStocksReadStatus_(st) {
+  if (st && st.data && st.data.data && st.data.data.status) return String(st.data.data.status);
+  if (st && st.data && st.data.status) return String(st.data.status);
+  return '';
+}
+
+function lkStocksStatus_(token, taskId) {
+  var st = wrFetchJson_(token, lkStocksHost_() + '/api/v1/warehouse_remains/tasks/' + encodeURIComponent(taskId) + '/status');
+  var status = lkStocksReadStatus_(st);
+  Logger.log('Остатки ЛК status HTTP ' + st.code + ' ' + status);
+  return { code: st.code, status: status, text: st.text };
+}
+
+function lkStocksDownload_(token, taskId, dateStr) {
+  var dl = wrFetchJson_(token, lkStocksHost_() + '/api/v1/warehouse_remains/tasks/' + encodeURIComponent(taskId) + '/download');
+  Logger.log('Остатки ЛК download HTTP ' + dl.code + ' bytes ' + String(dl.text || '').length);
+  if (dl.code === 204 || !dl.text) {
+    lkStocksFail_('Отчёт пустой (HTTP ' + dl.code + ')');
+    return null;
+  }
+  if (dl.code !== 200) {
+    lkStocksFail_('Скачать отчёт не удалось: HTTP ' + dl.code + '\n' + String(dl.text || '').substring(0, 300));
+    return null;
+  }
+  var rowsJson = dl.data;
+  if (rowsJson && !Array.isArray(rowsJson) && Array.isArray(rowsJson.data)) rowsJson = rowsJson.data;
+  if (!Array.isArray(rowsJson) || !rowsJson.length) {
+    lkStocksFail_('В отчёте нет строк. Ответ:\n' + String(dl.text || '').substring(0, 400));
+    return null;
+  }
+  return lkStocksWrite_(dateStr, rowsJson);
+}
+
 function recordLkStocks() {
   var token = getApiToken();
   if (!token) return;
 
-  var host = 'https://seller-analytics-api.wildberries.ru';
   var dateStr = Utilities.formatDate(new Date(), sheetTimeZone_(), 'yyyy-MM-dd');
   Logger.log('Остатки ЛК, дата среза ' + dateStr);
 
-  var createUrl = host + '/api/v1/warehouse_remains'
-    + '?locale=ru&groupByNm=true&groupBySa=true&groupBySize=true';
-  var created = wrFetchJson_(token, createUrl);
-  Logger.log('create HTTP ' + created.code + ' ' + String(created.text || '').substring(0, 400));
+  var created = lkStocksCreate_(token);
   if (created.code === 429) {
     lkStocksFail_('WB лимит: 1 создание отчёта в минуту. Подождите минуту и запустите ещё раз.');
     return;
@@ -5183,8 +5411,7 @@ function recordLkStocks() {
     return;
   }
 
-  var taskId = created.data && created.data.data && created.data.data.taskId;
-  if (!taskId && created.data && created.data.taskId) taskId = created.data.taskId;
+  var taskId = lkStocksTaskId_(created);
   if (!taskId) {
     lkStocksFail_('В ответе нет taskId:\n' + String(created.text || '').substring(0, 400));
     return;
@@ -5193,17 +5420,11 @@ function recordLkStocks() {
 
   var status = '';
   var i;
-  for (i = 0; i < 24; i++) {
-    Utilities.sleep(8000);
-    var st = wrFetchJson_(token, host + '/api/v1/warehouse_remains/tasks/' + encodeURIComponent(taskId) + '/status');
-    status = '';
-    if (st.data && st.data.data && st.data.data.status) status = String(st.data.data.status);
-    else if (st.data && st.data.status) status = String(st.data.status);
-    Logger.log('status ' + (i + 1) + ': HTTP ' + st.code + ' ' + status + ' ' + String(st.text || '').substring(0, 200));
-    if (st.code === 429) {
-      Utilities.sleep(6000);
-      continue;
-    }
+  for (i = 0; i < 18; i++) {
+    Utilities.sleep(i < 4 ? 4000 : 7000);
+    var st = lkStocksStatus_(token, taskId);
+    status = st.status;
+    if (st.code === 429) continue;
     if (String(status).toLowerCase() === 'done') break;
     if (/error|fail|cancel/i.test(status)) {
       lkStocksFail_('Отчёт не собрался, статус: ' + status);
@@ -5215,25 +5436,8 @@ function recordLkStocks() {
     return;
   }
 
-  var dl = wrFetchJson_(token, host + '/api/v1/warehouse_remains/tasks/' + encodeURIComponent(taskId) + '/download');
-  Logger.log('download HTTP ' + dl.code + ' bytes ' + String(dl.text || '').length);
-  if (dl.code === 204 || !dl.text) {
-    lkStocksFail_('Отчёт пустой (HTTP ' + dl.code + ')');
-    return;
-  }
-  if (dl.code !== 200) {
-    lkStocksFail_('Скачать отчёт не удалось: HTTP ' + dl.code + '\n' + String(dl.text || '').substring(0, 300));
-    return;
-  }
-
-  var rowsJson = dl.data;
-  if (rowsJson && !Array.isArray(rowsJson) && Array.isArray(rowsJson.data)) rowsJson = rowsJson.data;
-  if (!Array.isArray(rowsJson) || !rowsJson.length) {
-    lkStocksFail_('В отчёте нет строк. Ответ:\n' + String(dl.text || '').substring(0, 400));
-    return;
-  }
-
-  var written = lkStocksWrite_(dateStr, rowsJson);
+  var written = lkStocksDownload_(token, taskId, dateStr);
+  if (!written) return;
   showAlert(
     '✅ Остатки ЛК\n' +
     'Дата: ' + dateStr + '\n' +
@@ -7140,9 +7344,10 @@ function morningChainJobTimeoutMs_(jobId) {
     ads: 8 * 60 * 1000,
     funnel: 8 * 60 * 1000,
     orders: 10 * 60 * 1000,
-    products: 12 * 60 * 1000,
-    fbwStocks: 22 * 60 * 1000,
-    lkStocks: 12 * 60 * 1000,
+    products: 8 * 60 * 1000,
+    priceHistory: 8 * 60 * 1000,
+    fbwStocks: 8 * 60 * 1000,
+    lkStocks: 8 * 60 * 1000,
     transit: 10 * 60 * 1000,
     supplies: 22 * 60 * 1000,
     fbsOrders: 15 * 60 * 1000,
@@ -7200,10 +7405,21 @@ function runMorningChainWatchdog_() {
     return;
   }
 
+  var tries = Number(props.getProperty('WB_MORNING_TRIES') || '0') + 1;
+  if (tries <= 2) {
+    props.setProperty('WB_MORNING_TRIES', String(tries));
+    props.deleteProperty('WB_MORNING_STEP_RUNNING');
+    props.deleteProperty('WB_MORNING_WATCHDOG_JOB');
+    Logger.log('Утренняя цепочка: шаг ' + id + ' оборвался, повтор ' + tries);
+    morningChainSchedule_('runMorningChainTick_', 5000);
+    return;
+  }
+
   Logger.log('Утренняя цепочка: сторож — таймаут шага ' + id);
   if (typeof morningTgNote_ === 'function') {
     morningTgNote_(false, job.tg, 'время ожидания истекло');
   }
+  props.deleteProperty('WB_MORNING_TRIES');
   props.deleteProperty('WB_MORNING_STEP_RUNNING');
   props.deleteProperty('WB_MORNING_WATCHDOG_JOB');
   morningChainAdvance_(job);
@@ -7215,6 +7431,7 @@ var MORNING_CHAIN_JOBS_ = [
   { id: 'funnel', tg: 'Воронка' },
   { id: 'orders', tg: 'Заказы' },
   { id: 'products', tg: 'Товары' },
+  { id: 'priceHistory', tg: 'История цен' },
   { id: 'fbwStocks', tg: 'Остатки' },
   { id: 'lkStocks', tg: 'Остатки ЛК' },
   { id: 'transit', tg: 'В пути' },
@@ -7242,9 +7459,16 @@ function runMorningChain() {
   props.deleteProperty('WB_MORNING_CHAIN_WAIT');
   props.deleteProperty('WB_MORNING_CHAIN_WAIT_FBS');
   props.deleteProperty('WB_MORNING_SAFETY');
+  props.deleteProperty('WB_MORNING_TRIES');
+  props.deleteProperty('WB_MORNING_REQUEUE');
+  props.deleteProperty('WB_MORNING_REQUEUE_MS');
+  props.deleteProperty('WB_LK_TASK_ID');
+  props.deleteProperty('WB_LK_TASK_DATE');
+  props.deleteProperty('WB_LK_POLLS');
   props.setProperty('WB_MORNING_JOB', 'finance');
   morningTgInit_();
   morningChainClearPending_();
+  morningLkKickoff_();
   Logger.log('Утренняя цепочка: старт');
   morningChainSchedule_('runMorningChainTick_', 1000);
 }
@@ -7308,8 +7532,20 @@ function runMorningChainTick_() {
     Logger.log('Утренняя цепочка: шаг ' + job.id);
     morningChainRunStep_(job.id, function() { morningChainRunJob_(job.id); });
     if (!morningChainOn_()) return;
+    if (props.getProperty('WB_MORNING_REQUEUE') === '1') {
+      var waitMs = Number(props.getProperty('WB_MORNING_REQUEUE_MS') || '15000');
+      props.deleteProperty('WB_MORNING_REQUEUE');
+      props.deleteProperty('WB_MORNING_REQUEUE_MS');
+      props.deleteProperty('WB_MORNING_STEP_RUNNING');
+      props.deleteProperty('WB_MORNING_WATCHDOG_JOB');
+      if (typeof clearTriggersForHandler_ === 'function') clearTriggersForHandler_('runMorningChainWatchdog_');
+      Logger.log('Утренняя цепочка: ' + job.id + ' ждёт отчёт, следующий заход через ' + waitMs + ' мс');
+      morningChainSchedule_('runMorningChainTick_', waitMs);
+      return;
+    }
     props.deleteProperty('WB_MORNING_STEP_RUNNING');
     props.deleteProperty('WB_MORNING_WATCHDOG_JOB');
+    props.deleteProperty('WB_MORNING_TRIES');
     if (typeof clearTriggersForHandler_ === 'function') clearTriggersForHandler_('runMorningChainWatchdog_');
     morningChainAdvance_(job);
   } finally {
@@ -7330,6 +7566,7 @@ function morningChainStopTick_() {
 
 function morningChainAdvance_(job) {
   var props = PropertiesService.getScriptProperties();
+  props.deleteProperty('WB_MORNING_TRIES');
   if (job.next === 'waitStatuses') {
     morningChainStopTick_();
     props.setProperty('WB_MORNING_JOB', 'waitStatuses');
@@ -7366,6 +7603,7 @@ function morningChainRunJob_(id) {
     else if (id === 'funnel') morningJobFunnel_();
     else if (id === 'orders') morningJobOrders_();
     else if (id === 'products') morningJobProducts_();
+    else if (id === 'priceHistory') morningJobPriceHistory_();
     else if (id === 'fbwStocks') morningJobFbwStocks_();
     else if (id === 'lkStocks') morningJobLkStocks_();
     else if (id === 'transit') morningJobTransit_();
@@ -7439,11 +7677,7 @@ function morningJobOrders_() {
 }
 
 function morningJobProducts_() {
-  if (!morningJobToken_()) {
-    morningTgNote_(false, 'Товары', 'нет токена');
-    morningTgNote_(false, 'История цен', 'нет токена');
-    return;
-  }
+  if (!morningJobToken_()) { morningTgNote_(false, 'Товары', 'нет токена'); return; }
   morningChainClearSheetFilter_('Товары');
   var lines = [];
   tgRunStep_(lines, 'Товары', function() {
@@ -7451,7 +7685,12 @@ function morningJobProducts_() {
       loadAllProducts();
     });
   });
+}
+
+function morningJobPriceHistory_() {
+  if (!morningJobToken_()) { morningTgNote_(false, 'История цен', 'нет токена'); return; }
   morningChainClearSheetFilter_('История цен');
+  var lines = [];
   tgRunStep_(lines, 'История цен', function() {
     tgWatch_(lines, 'История цен', function() {
       savePriceHistory();
@@ -7459,15 +7698,99 @@ function morningJobProducts_() {
   });
 }
 
+function morningChainRequeue_(afterMs) {
+  var props = PropertiesService.getScriptProperties();
+  props.setProperty('WB_MORNING_REQUEUE', '1');
+  props.setProperty('WB_MORNING_REQUEUE_MS', String(afterMs || 15000));
+}
+
+/** Заказывает отчёт ЛК в начале утра, чтобы WB собирал его параллельно с остальными шагами. */
+function morningLkKickoff_() {
+  try {
+    var token = morningJobToken_();
+    if (!token) return;
+    var created = lkStocksCreate_(token);
+    if (created.code !== 200) {
+      Logger.log('Остатки ЛК: ранний заказ не вышел, HTTP ' + created.code);
+      return;
+    }
+    var taskId = lkStocksTaskId_(created);
+    if (!taskId) return;
+    var props = PropertiesService.getScriptProperties();
+    props.setProperty('WB_LK_TASK_ID', taskId);
+    props.setProperty('WB_LK_TASK_DATE', Utilities.formatDate(new Date(), sheetTimeZone_(), 'yyyy-MM-dd'));
+    props.deleteProperty('WB_LK_POLLS');
+    Logger.log('Остатки ЛК: отчёт заказан заранее ' + taskId);
+  } catch (e) {
+    Logger.log('Остатки ЛК kickoff: ' + e);
+  }
+}
+
 function morningJobLkStocks_() {
-  if (!morningJobToken_()) { morningTgNote_(false, 'Остатки ЛК', 'нет токена'); return; }
+  var token = morningJobToken_();
+  if (!token) { morningTgNote_(false, 'Остатки ЛК', 'нет токена'); return; }
+  var props = PropertiesService.getScriptProperties();
+  var dateStr = Utilities.formatDate(new Date(), sheetTimeZone_(), 'yyyy-MM-dd');
+  var taskId = props.getProperty('WB_LK_TASK_DATE') === dateStr ? (props.getProperty('WB_LK_TASK_ID') || '') : '';
+  var polls = Number(props.getProperty('WB_LK_POLLS') || '0');
+
+  if (!taskId) {
+    var created = lkStocksCreate_(token);
+    if (created.code === 429) {
+      if (polls >= 4) { morningTgNote_(false, 'Остатки ЛК', 'лимит WB, отчёт не создан'); return; }
+      props.setProperty('WB_LK_POLLS', String(polls + 1));
+      morningChainRequeue_(65000);
+      return;
+    }
+    if (created.code !== 200) {
+      morningTgNote_(false, 'Остатки ЛК', 'HTTP ' + created.code);
+      return;
+    }
+    taskId = lkStocksTaskId_(created);
+    if (!taskId) { morningTgNote_(false, 'Остатки ЛК', 'нет taskId'); return; }
+    props.setProperty('WB_LK_TASK_ID', taskId);
+    props.setProperty('WB_LK_TASK_DATE', dateStr);
+    props.setProperty('WB_LK_POLLS', '0');
+    morningChainRequeue_(15000);
+    return;
+  }
+
+  var st = lkStocksStatus_(token, taskId);
+  if (st.code === 429) {
+    if (polls >= 12) { morningTgNote_(false, 'Остатки ЛК', 'лимит WB'); return; }
+    props.setProperty('WB_LK_POLLS', String(polls + 1));
+    morningChainRequeue_(20000);
+    return;
+  }
+  var status = String(st.status || '').toLowerCase();
+  if (status && /error|fail|cancel/.test(status)) {
+    props.deleteProperty('WB_LK_TASK_ID');
+    if (polls < 2) {
+      props.setProperty('WB_LK_POLLS', String(polls + 1));
+      Logger.log('Остатки ЛК: статус ' + st.status + ', заказываем отчёт заново');
+      morningChainRequeue_(5000);
+      return;
+    }
+    morningTgNote_(false, 'Остатки ЛК', 'статус ' + st.status);
+    return;
+  }
+  if (status !== 'done') {
+    if (polls >= 12) { morningTgNote_(false, 'Остатки ЛК', 'отчёт не готов'); return; }
+    props.setProperty('WB_LK_POLLS', String(polls + 1));
+    Logger.log('Остатки ЛК: ждём отчёт, круг ' + (polls + 1));
+    morningChainRequeue_(15000);
+    return;
+  }
+
   morningChainClearSheetFilter_('Остатки ЛК');
   var lines = [];
   tgRunStep_(lines, 'Остатки ЛК', function() {
     tgWatch_(lines, 'Остатки ЛК', function() {
-      recordLkStocks();
+      lkStocksDownload_(token, taskId, dateStr);
     });
   });
+  props.deleteProperty('WB_LK_TASK_ID');
+  props.deleteProperty('WB_LK_POLLS');
 }
 
 function morningJobFbwStocks_() {
