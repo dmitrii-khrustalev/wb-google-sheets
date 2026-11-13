@@ -8,6 +8,7 @@
 //   FBS Склады / FBS Офисы
 // На «FBS Заказы», «FBS Остатки» и «FBS Поставка_состав» при сборке
 // считаются: Артикул, Дата (где нет), Вес, кг за 1 шт, Вес, кг за 1 шт сумма.
+// «FBS Остатки» в рабочей книге — только последний день снимка.
 // Сырые FBS_* и «FBS Служебное» скрываются. Пробы и неиспользуемые листы удаляются.
 //
 // Функции:
@@ -368,6 +369,7 @@ function composeFbsReports(silent) {
   }
 
   if (stocks && stocks.length > 1) {
+    stocks = cmpLatestStockDay_(stocks, log);
     stocks = cmpEnrichStocks_(ss, stocks, log);
     cmpWrite_(ss, 'FBS Остатки', stocks, log);
     cmpFormatOrderCalcCols_(ss, 'FBS Остатки');
@@ -888,6 +890,43 @@ function cmpHeaderIndex_(headers, names, fallback) {
 function cmpNormKey_(value) {
   if (value === undefined || value === null || value === '') return '';
   return String(value).trim().toLowerCase();
+}
+
+function cmpStockDayKey_(value) {
+  if (Object.prototype.toString.call(value) === '[object Date]' && !isNaN(value.getTime())) {
+    return Utilities.formatDate(value, Session.getScriptTimeZone(), 'yyyy-MM-dd');
+  }
+  var s = String(value == null ? '' : value).trim();
+  var iso = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (iso) return iso[1] + '-' + iso[2] + '-' + iso[3];
+  var ru = s.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})/);
+  if (ru) return ru[3] + '-' + ('0' + ru[2]).slice(-2) + '-' + ('0' + ru[1]).slice(-2);
+  return '';
+}
+
+/** В рабочий лист «FBS Остатки» попадает только последний день снимка. */
+function cmpLatestStockDay_(table, log) {
+  if (!table || table.length < 2) return table;
+  var headers = table[0];
+  var dateCol = 0;
+  var c;
+  for (c = 0; c < headers.length; c++) {
+    var h = String(headers[c] || '').toLowerCase();
+    if (h === 'дата' || h === 'date') { dateCol = c; break; }
+  }
+  var best = '';
+  var i;
+  for (i = 1; i < table.length; i++) {
+    var key = cmpStockDayKey_(table[i][dateCol]);
+    if (key && key > best) best = key;
+  }
+  if (!best) return table;
+  var out = [headers];
+  for (i = 1; i < table.length; i++) {
+    if (cmpStockDayKey_(table[i][dateCol]) === best) out.push(table[i]);
+  }
+  if (log) log.push(['FBS Остатки день', best + ' | ' + (out.length - 1) + ' из ' + (table.length - 1)]);
+  return out;
 }
 
 function cmpEnrichStocks_(ss, table, log) {

@@ -10,6 +10,7 @@
 //
 // Функции:
 //   loadFbsOrders   — выгрузка: новые + 30 дней + статусы + стикеры + архив в накопитель
+//   утро (daily): новые + 14 дней, без архива, статусы только у ещё не закрытых
 // ============================================
 
 var ORD_MP = 'https://marketplace-api.wildberries.ru';
@@ -17,6 +18,7 @@ var ORD_PAUSE_MS = 250;
 var ORD_LIMIT = 1000;
 var ORD_STATUS_BATCH = 1000;
 var ORD_STICKER_BATCH = 100;
+var ORD_DAILY_DAYS_ = 14;
 
 var ORD_CARGO = { 1: 'МГТ', 2: 'СГТ', 3: 'КГТ+' };
 var ORD_CARGO_STR = { mgt: 'МГТ', sgt: 'СГТ', kgtPlus: 'КГТ+' };
@@ -87,7 +89,8 @@ function loadFbsOrders(opts) {
   var newOrders = ordExtractList_(newRes.data, 'orders');
   log.push(['GET /api/v3/orders/new', newRes.code + ' | ' + newOrders.length]);
 
-  var listOrders = ordFetchAllOrders_(token, log);
+  var listDays = daily ? ORD_DAILY_DAYS_ : 30;
+  var listOrders = ordFetchAllOrders_(token, log, listDays);
 
   var allForStatus = newOrders.concat(listOrders);
   var ids = ordUniqueIds_(allForStatus);
@@ -110,15 +113,20 @@ function loadFbsOrders(opts) {
     log.push(['stickers', 'пропущены (ежедневный режим)']);
   }
 
-  var archive = ordFetchArchiveRange_(token, log, 4, 18, 8000);
-  log.push(['Архив для накопителя', String(archive.length)]);
+  var archive = [];
+  if (daily) {
+    log.push(['Архив', 'пропущен (ежедневный режим)']);
+  } else {
+    archive = ordFetchArchiveRange_(token, log, 4, 18, 8000);
+    log.push(['Архив для накопителя', String(archive.length)]);
+  }
 
   var jobs = [];
   if (newOrders.length) jobs.push(['FBS_Заказы_новые', ordOrdersToRows_(newOrders, 'new')]);
   else log.push(['FBS_Заказы_новые', 'пусто — лист не трогали']);
 
   var incoming = [];
-  if (listOrders.length) incoming = ordOrdersMergedToRows_(listOrders, statusMap, 'orders_30d');
+  if (listOrders.length) incoming = ordOrdersMergedToRows_(listOrders, statusMap, daily ? 'orders_14d' : 'orders_30d');
   if (newOrders.length) incoming = wbMergeById_(incoming, ordOrdersToRows_(newOrders, 'new'), ['id'], 'FBS_Заказы');
   if (archive.length) incoming = wbMergeById_(incoming, ordArchiveToRows_(archive, '', ''), ['id'], 'FBS_Заказы');
 
@@ -127,10 +135,15 @@ function loadFbsOrders(opts) {
   var merged = wbMergeById_(existing, incoming, ['id'], 'FBS_Заказы');
   log.push(['Заказов было / пришло / стало', Math.max(0, existing.length - 1) + ' / ' + Math.max(0, incoming.length - 1) + ' / ' + Math.max(0, merged.length - 1)]);
 
-  var mergedIds = ordIdsFromTable_(merged);
   var needStatus = [];
-  for (var m = 0; m < mergedIds.length; m++) {
-    if (!statusMap[String(mergedIds[m])]) needStatus.push(mergedIds[m]);
+  if (daily) {
+    needStatus = ordOpenStatusIds_(existing, statusMap);
+    log.push(['Статусы незакрытых', String(needStatus.length)]);
+  } else {
+    var mergedIds = ordIdsFromTable_(merged);
+    for (var m = 0; m < mergedIds.length; m++) {
+      if (!statusMap[String(mergedIds[m])]) needStatus.push(mergedIds[m]);
+    }
   }
   var extraStatus = ordFetchStatuses_(token, needStatus, log);
   var statusAll = statusItems.concat(extraStatus);
@@ -147,7 +160,7 @@ function loadFbsOrders(opts) {
   }
   ordNotify_(
     'Выгрузка: новых ' + newOrders.length +
-    ', за 30 дней ' + listOrders.length +
+    ', за ' + listDays + ' дн. ' + listOrders.length +
     ', накопитель ' + Math.max(0, merged.length - 1) +
     ', статусов ' + statusAll.length +
     ', архив ' + archive.length,
@@ -188,12 +201,13 @@ function ordFetchJson_(token, method, url, body) {
   return { code: 429, data: null, text: 'Too many requests' };
 }
 
-function ordFetchAllOrders_(token, log) {
+function ordFetchAllOrders_(token, log, days) {
   var all = [];
   var next = 0;
   var pages = 0;
+  var span = days || 30;
   var nowSec = Math.floor(Date.now() / 1000);
-  var fromSec = nowSec - 30 * 24 * 3600;
+  var fromSec = nowSec - span * 24 * 3600;
 
   while (pages < 50) {
     pages++;
@@ -323,6 +337,51 @@ function ordIdsFromTable_(table) {
     var key = String(id);
     if (seen[key]) continue;
     seen[key] = true;
+    out.push(id);
+  }
+  return out;
+}
+
+function ordWbDone_(code, name) {
+  var c = String(code || '').toLowerCase();
+  if (c === 'sold' || c === 'canceled' || c === 'canceled_by_client' ||
+      c === 'declined_by_client' || c === 'defect' || c === 'canceled_by_carrier') return true;
+  var n = String(name || '').toLowerCase();
+  return n === 'продано' || n === 'брак' || n.indexOf('отменено') >= 0;
+}
+
+/** Старые строки журнала, у которых статус ещё может измениться. known — уже запрошенные id. */
+function ordOpenStatusIds_(table, known) {
+  var out = [];
+  if (!table || table.length < 2) return out;
+  var h = table[0];
+  var idCol = -1;
+  var wbCol = -1;
+  var nameCol = -1;
+  var c;
+  for (c = 0; c < h.length; c++) {
+    var name = String(h[c] || '');
+    if (idCol < 0 && (name === 'id' || name === 'orderId' || name === 'orderID' || name === 'ID задания')) idCol = c;
+    if (wbCol < 0 && name === 'wbStatus') wbCol = c;
+    if (nameCol < 0 && name === 'wbStatus_name') nameCol = c;
+  }
+  if (typeof wbColIdx_ === 'function') {
+    if (idCol < 0) idCol = wbColIdx_(h, ['id', 'orderId', 'orderID', 'ID задания']);
+    if (wbCol < 0) wbCol = wbColIdx_(h, ['wbStatus']);
+    if (nameCol < 0) nameCol = wbColIdx_(h, ['wbStatus_name']);
+  }
+  if (idCol < 0) return out;
+  var seen = {};
+  var r;
+  for (r = 1; r < table.length; r++) {
+    var id = table[r][idCol];
+    if (id === undefined || id === null || id === '') continue;
+    var key = String(id);
+    if (seen[key] || (known && known[key])) continue;
+    seen[key] = true;
+    var code = wbCol >= 0 ? table[r][wbCol] : '';
+    var label = nameCol >= 0 ? table[r][nameCol] : '';
+    if (ordWbDone_(code, label)) continue;
     out.push(id);
   }
   return out;

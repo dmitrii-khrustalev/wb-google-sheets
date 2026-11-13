@@ -14,6 +14,7 @@
 //   loadFbsSupplies   — полный список + карточка GET /supplies/{id}
 //                       (closedAt/scanDt) + ID заданий + короба.
 //                       QR и стикеры коробов — у закрытых, без картинок.
+//   утро (daily): карточка и состав только у открытых и только что закрытых.
 // ============================================
 
 var SUP_MP = 'https://marketplace-api.wildberries.ru';
@@ -45,11 +46,20 @@ function loadFbsSupplies(opts) {
   log.push(['Шаг', 'Результат']);
 
   var supplies = supFetchAllSupplies_(token, log);
-  var samplesForDetail = supplies.slice(0, SUP_DETAIL_MAX);
-  if (supplies.length > SUP_DETAIL_MAX) {
+  var detailPool = supplies;
+  if (daily) {
+    var closedMap = supStoredClosed_(wbReadSheet_(supBook_(), ['FBS_Поставки']));
+    detailPool = [];
+    for (var di = 0; di < supplies.length; di++) {
+      if (supNeedsDetail_(supplies[di], closedMap)) detailPool.push(supplies[di]);
+    }
+    log.push(['Детали утром', detailPool.length + ' из ' + supplies.length + ' (открытые и только что закрытые)']);
+  }
+  var samplesForDetail = detailPool.slice(0, SUP_DETAIL_MAX);
+  if (detailPool.length > SUP_DETAIL_MAX) {
     log.push([
       'Детали ограничены',
-      'список полный (' + supplies.length + '), order-ids/trbx/QR только у первых ' + SUP_DETAIL_MAX
+      'к разбору ' + detailPool.length + ', order-ids/trbx только у первых ' + SUP_DETAIL_MAX
     ]);
   }
 
@@ -244,6 +254,58 @@ function supFetchJson_(token, method, url, body) {
     }
   }
   return { code: 429, data: null, text: 'Too many requests' };
+}
+
+function supIsClosedValue_(value) {
+  var s = String(value == null ? '' : value).trim().toLowerCase();
+  return s === 'да' || s === 'true' || s === '1' || s === 'закрыта' || s === 'закрыто';
+}
+
+function supStoredClosed_(table) {
+  var map = {};
+  if (!table || table.length < 2) return map;
+  var h = table[0];
+  var idCol = -1;
+  var doneCol = -1;
+  var nameCol = -1;
+  var c;
+  for (c = 0; c < h.length; c++) {
+    var name = String(h[c] || '');
+    if (idCol < 0 && (name === 'id' || name === 'ID поставки')) idCol = c;
+    if (doneCol < 0 && name === 'done') doneCol = c;
+    if (nameCol < 0 && name === 'done_name') nameCol = c;
+  }
+  if (typeof wbColIdx_ === 'function') {
+    if (idCol < 0) idCol = wbColIdx_(h, ['id', 'ID поставки']);
+    if (doneCol < 0) doneCol = wbColIdx_(h, ['done']);
+    if (nameCol < 0) nameCol = wbColIdx_(h, ['done_name']);
+  }
+  if (idCol < 0) return map;
+  var r;
+  for (r = 1; r < table.length; r++) {
+    var sid = String(table[r][idCol] || '');
+    if (!sid) continue;
+    var closed = (doneCol >= 0 && supIsClosedValue_(table[r][doneCol])) ||
+      (nameCol >= 0 && supIsClosedValue_(table[r][nameCol]));
+    if (closed) map[sid] = true;
+  }
+  return map;
+}
+
+function supClosedRecently_(item) {
+  var raw = item && (item.closedAt || item.scanDt);
+  if (!raw) return false;
+  var t = Date.parse(String(raw));
+  if (isNaN(t)) return false;
+  var age = Date.now() - t;
+  return age <= 2 * 24 * 60 * 60 * 1000 && age >= -60 * 60 * 1000;
+}
+
+function supNeedsDetail_(item, closedMap) {
+  if (!item || !item.id) return false;
+  if (item.done !== true) return true;
+  if (supClosedRecently_(item)) return true;
+  return !closedMap[String(item.id)];
 }
 
 function supFetchAllSupplies_(token, log) {

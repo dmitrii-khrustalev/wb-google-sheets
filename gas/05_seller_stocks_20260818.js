@@ -887,25 +887,16 @@ function fbsEnsureDateColumnValues_(values) {
 
 function fbsAppendStocksSheet_(dataRows, log) {
   if (!dataRows || !dataRows.length) return 0;
-  var dest = fbsBook_();
   var light = fbsSidecar_();
-  var raw = wbReadSheet_(dest, [FBS_STOCKS_SHEET]);
-  var needRewriteHeader = raw.length && String((raw[0] || [])[0] || '').toLowerCase() !== 'дата' &&
-    String((raw[0] || [])[0] || '').toLowerCase() !== 'date';
+  var raw = wbReadSheetApp_(light, FBS_STOCKS_SHEET);
+  if (!raw || raw.length < 2) raw = wbReadSheetApp_(fbsBook_(), FBS_STOCKS_SHEET);
   var values = fbsEnsureDateColumnValues_(raw);
   var headers = values[0];
   var dateIdx = 0;
-  var whIdx = 1;
-  var chrtIdx = 8;
-  for (var h = 0; h < headers.length; h++) {
-    var name = String(headers[h] || '');
-    if (typeof wbIs_ === 'function') {
-      if (wbIs_(name, 'warehouseId')) whIdx = h;
-      if (wbIs_(name, 'chrtId')) chrtIdx = h;
-    } else {
-      if (name === 'warehouseId') whIdx = h;
-      if (name === 'chrtId') chrtIdx = h;
-    }
+  var h;
+  for (h = 0; h < headers.length; h++) {
+    var name = String(headers[h] || '').toLowerCase();
+    if (name === 'дата' || name === 'date') { dateIdx = h; break; }
   }
 
   var existing = {};
@@ -934,32 +925,12 @@ function fbsAppendStocksSheet_(dataRows, log) {
     newRows.push(row);
   }
 
-  if (needRewriteHeader || values.length <= 1 || removed) {
-    var all = (values.length <= 1 ? [headers] : values).concat(newRows);
-    wbWriteSheetSafe_(dest, FBS_STOCKS_SHEET, all, log);
-    if (log) log.push(['Запись', newRows.length ? 'перезаписан день, строк ' + newRows.length : 'снят день, новых нет']);
-    return newRows.length;
+  var all = (values.length <= 1 ? [headers] : values).concat(newRows);
+  wbWriteSheetApp_(light, FBS_STOCKS_SHEET, all);
+  if (log) {
+    log.push(['Сырой файл', 'история ' + Math.max(0, values.length - 1) + ', сегодня ' + newRows.length]);
+    log.push(['Главная книга', 'сырые остатки не копируются, в сборку уйдёт последний день']);
   }
-
-  if (!newRows.length) {
-    if (log) log.push(['Дозапись', 'нет строк с API']);
-    return 0;
-  }
-
-  var sheet = light.getSheetByName(FBS_STOCKS_SHEET);
-  if (!sheet || sheet.getLastRow() < 2) {
-    wbWriteSheetApp_(light, FBS_STOCKS_SHEET, values.concat(newRows));
-  } else {
-    wbClearFilter_(sheet);
-    var start = sheet.getLastRow() + 1;
-    for (var b = 0; b < newRows.length; b += 1000) {
-      var batch = newRows.slice(b, b + 1000);
-      sheet.getRange(start + b, 1, batch.length, colCount).setValues(batch);
-    }
-    wbEnsureFilter_(sheet);
-  }
-  wbCopySheetTo_(light, FBS_STOCKS_SHEET, dest, log);
-  if (log) log.push(['Дозапись', 'добавлено ' + newRows.length]);
   return newRows.length;
 }
 
