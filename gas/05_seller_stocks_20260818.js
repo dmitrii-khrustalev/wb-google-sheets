@@ -929,7 +929,7 @@ function fbsAppendStocksSheet_(dataRows, log) {
   wbWriteSheetApp_(light, FBS_STOCKS_SHEET, all);
   if (log) {
     log.push(['Сырой файл', 'история ' + Math.max(0, values.length - 1) + ', сегодня ' + newRows.length]);
-    log.push(['Главная книга', 'сырые остатки не копируются, в сборку уйдёт последний день']);
+    log.push(['Главная книга', 'в сборку уйдёт вся история снимков']);
   }
   return newRows.length;
 }
