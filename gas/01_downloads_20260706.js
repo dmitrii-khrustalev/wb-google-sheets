@@ -5582,10 +5582,18 @@ function lkStocksEnsureSheet_(ss) {
 
 function lkStocksHeadersMatch_(sheet, expected) {
   if (!sheet || sheet.getLastRow() < 1 || sheet.getLastColumn() < expected.length) return false;
-  var h = sheet.getRange(1, 1, 1, expected.length).getValues()[0];
+  var lastCol = sheet.getLastColumn();
+  var h = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
   var i;
   for (i = 0; i < expected.length; i++) {
     if (String(h[i] || '').trim() !== expected[i]) return false;
+  }
+  // Короткая шапка совпадает только если справа нет ещё одной заполненной колонки.
+  // Иначе «Объём» + «Пострадавший» ошибочно считается шапкой без «Пострадавший».
+  if (lastCol > expected.length) {
+    for (i = expected.length; i < lastCol; i++) {
+      if (String(h[i] || '').trim()) return false;
+    }
   }
   return true;
 }
@@ -5745,15 +5753,20 @@ function lkStocksWrite_(dateStr, items) {
   var oldLeft = !!ss.getSheetByName(LK_STOCKS_SHEET_OLD_);
   if (typeof wbClearFilter_ === 'function') wbClearFilter_(sheet);
   var rebuilt = false;
-  if (lkStocksHeadersMatch_(sheet, LK_STOCKS_HEADERS_OLD_)) {
-    lkStocksMigrateOld_(sheet, victimMap);
-    rebuilt = true;
-  } else if (lkStocksHeadersMatch_(sheet, LK_STOCKS_HEADERS_MID_)) {
-    lkStocksMigrateMid_(sheet, victimMap);
-    rebuilt = true;
-  } else if (lkStocksHeadersMatch_(sheet, LK_STOCKS_HEADERS_VICTIM_AFTER_REGION_)) {
-    lkStocksMigrateVictimPos_(sheet);
-    rebuilt = true;
+  // Полная шапка из 14 колонок уже на месте: миграции не запускаем.
+  // Иначе промежуточная шапка из 13 колонок совпадает с началом текущей,
+  // и лист каждый день переписывается целиком.
+  if (!lkStocksHeadersOk_(sheet)) {
+    if (lkStocksHeadersMatch_(sheet, LK_STOCKS_HEADERS_OLD_)) {
+      lkStocksMigrateOld_(sheet, victimMap);
+      rebuilt = true;
+    } else if (lkStocksHeadersMatch_(sheet, LK_STOCKS_HEADERS_MID_)) {
+      lkStocksMigrateMid_(sheet, victimMap);
+      rebuilt = true;
+    } else if (lkStocksHeadersMatch_(sheet, LK_STOCKS_HEADERS_VICTIM_AFTER_REGION_)) {
+      lkStocksMigrateVictimPos_(sheet);
+      rebuilt = true;
+    }
   }
   if (!lkStocksHeadersOk_(sheet)) {
     sheet.clear();
