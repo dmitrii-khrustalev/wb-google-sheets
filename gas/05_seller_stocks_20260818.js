@@ -136,6 +136,7 @@ function loadSellerWarehouseStocks(opts) {
     ' (день перезаписан)',
     url
   );
+  return { date: dateStr, added: added };
 }
 
 // --------------------------------------------
@@ -421,14 +422,36 @@ function wbDaily_(opts) {
   return opts === true || (opts && opts.daily === true);
 }
 
-function wbReuseSheet_(ss, name) {
-  var sheet = ss.getSheetByName(name);
-  if (sheet) {
-    wbClearFilter_(sheet);
-    sheet.clear();
-    return sheet;
+function wbEnsureGrid_(sheet, rows, cols) {
+  var maxR = sheet.getMaxRows();
+  var maxC = sheet.getMaxColumns();
+  if (maxR < rows) sheet.insertRowsAfter(maxR, rows - maxR);
+  if (maxC < cols) sheet.insertColumnsAfter(maxC, cols - maxC);
+}
+
+/** Пишет строки пачками, начиная с firstRow. Остальной лист не трогает. */
+function wbWriteRowsAt_(sheet, firstRow, rows, width) {
+  if (!rows.length) return;
+  wbEnsureGrid_(sheet, firstRow + rows.length - 1, width);
+  var CHUNK = 2000;
+  for (var start = 0; start < rows.length; start += CHUNK) {
+    var batch = [];
+    var end = Math.min(start + CHUNK, rows.length);
+    for (var r = start; r < end; r++) {
+      var row = rows[r] ? rows[r].slice(0, width) : [];
+      while (row.length < width) row.push('');
+      batch.push(row);
+    }
+    sheet.getRange(firstRow + start, 1, batch.length, width).setValues(batch);
   }
-  return ss.insertSheet(name);
+}
+
+/** Убирает старые строки ниже lastRow. */
+function wbTrimBelow_(sheet, lastRow) {
+  var was = sheet.getLastRow();
+  if (was > lastRow) {
+    sheet.getRange(lastRow + 1, 1, was - lastRow, sheet.getLastColumn()).clearContent();
+  }
 }
 
 function fbsSidecar_() {
@@ -470,9 +493,13 @@ function wbReadSheet_(ss, names) {
   return wbReadSheetApp_(ss, names);
 }
 
+/**
+ * Пишет таблицу поверх старой и только потом убирает лишнее.
+ * Лист заранее не очищаем: обрыв запуска не должен стирать историю.
+ */
 function wbWriteSheetApp_(ss, name, rows) {
   rows = wbFormatSheetDates_(rows);
-  var sheet = wbReuseSheet_(ss, name);
+  var sheet = ss.getSheetByName(name) || ss.insertSheet(name);
   wbClearFilter_(sheet);
 
   var width = 1;
@@ -480,16 +507,20 @@ function wbWriteSheetApp_(ss, name, rows) {
     if (rows[i] && rows[i].length > width) width = rows[i].length;
   }
 
-  var CHUNK = 500;
-  for (var start = 0; start < rows.length; start += CHUNK) {
-    var end = Math.min(start + CHUNK, rows.length);
-    var batch = [];
-    for (var r = start; r < end; r++) {
-      var row = rows[r] ? rows[r].slice() : [];
-      while (row.length < width) row.push('');
-      batch.push(row);
+  var oldCols = sheet.getLastColumn();
+  if (oldCols > 0) {
+    var oldHead = sheet.getRange(1, 1, 1, oldCols).getValues()[0];
+    var same = oldCols === rows[0].length;
+    for (var h = 0; same && h < oldCols; h++) {
+      if (String(oldHead[h]) !== String(rows[0][h])) same = false;
     }
-    sheet.getRange(start + 1, 1, batch.length, width).setValues(batch);
+    if (!same) sheet.clearFormats();
+  }
+
+  wbWriteRowsAt_(sheet, 1, rows, width);
+  wbTrimBelow_(sheet, rows.length);
+  if (oldCols > width) {
+    sheet.getRange(1, width + 1, rows.length, oldCols - width).clearContent();
   }
   sheet.setFrozenRows(1);
   wbEnsureFilter_(sheet);
@@ -540,10 +571,13 @@ function wbEnsureFbsFilters_(ss, log) {
   if (log) log.push(['Фильтры ' + (allOnThis ? 'сырой файл' : 'главная'), String(n)]);
 }
 
+/** false — копия не удалась (причина в журнале). */
 function wbCopySheetTo_(srcSs, name, destSs, log) {
-  if (!srcSs || !destSs || srcSs.getId() === destSs.getId()) return;
+  if (!srcSs || !destSs || srcSs.getId() === destSs.getId()) return true;
   var src = srcSs.getSheetByName(name);
-  if (!src) return;
+  if (!src) return true;
+  var copied = null;
+  var renamed = false;
   try {
     var old = destSs.getSheetByName(name);
     var keepIndex = 0;
@@ -554,9 +588,10 @@ function wbCopySheetTo_(srcSs, name, destSs, log) {
       try { keepColor = old.getTabColor(); } catch (e1) {}
       try { keepHidden = old.isSheetHidden(); } catch (e2) {}
     }
-    var copied = src.copyTo(destSs);
+    copied = src.copyTo(destSs);
     if (old && old.getSheetId() !== copied.getSheetId()) destSs.deleteSheet(old);
     copied.setName(name);
+    renamed = true;
     if (keepColor) {
       try { copied.setTabColor(keepColor); } catch (e3) {}
     }
@@ -571,9 +606,14 @@ function wbCopySheetTo_(srcSs, name, destSs, log) {
     }
     wbEnsureFilter_(copied);
     if (log) log.push(['Скопирован в главную', name]);
+    return true;
   } catch (e) {
     Logger.log('copyTo ' + name + ': ' + e);
     if (log) log.push(['Не скопировали в главную ' + name, String(e) + ' | сырьё: ' + srcSs.getUrl()]);
+    if (copied && !renamed) {
+      try { destSs.deleteSheet(copied); } catch (e6) {}
+    }
+    return false;
   }
 }
 
@@ -752,12 +792,27 @@ function wbMergePairRows_(oldTable, newTable, colA, colB) {
   return out;
 }
 
+var WB_TZ_CACHE_ = '';
 function wbTz_() {
+  if (WB_TZ_CACHE_) return WB_TZ_CACHE_;
   try {
-    return Session.getScriptTimeZone() || 'Europe/Moscow';
+    WB_TZ_CACHE_ = Session.getScriptTimeZone() || 'Europe/Moscow';
   } catch (e) {
-    return 'Europe/Moscow';
+    WB_TZ_CACHE_ = 'Europe/Moscow';
   }
+  return WB_TZ_CACHE_;
+}
+
+/** Формат даты с памятью: одинаковые даты не пересчитываем (вызов службы Google медленный). */
+var WB_FMT_CACHE_ = {};
+function wbFmtDate_(d, pattern) {
+  var key = pattern + '|' + d.getTime();
+  var v = WB_FMT_CACHE_[key];
+  if (v === undefined) {
+    v = Utilities.formatDate(d, wbTz_(), pattern);
+    WB_FMT_CACHE_[key] = v;
+  }
+  return v;
 }
 
 function wbParseDate_(value) {
@@ -794,13 +849,13 @@ function wbHasTime_(value) {
 function wbDate_(value) {
   var d = wbParseDate_(value);
   if (!d) return value === 0 || value === false ? value : (value || '');
-  return Utilities.formatDate(d, wbTz_(), 'dd.MM.yyyy');
+  return wbFmtDate_(d, 'dd.MM.yyyy');
 }
 
 function wbDateTime_(value) {
   var d = wbParseDate_(value);
   if (!d) return value === 0 || value === false ? value : (value || '');
-  return Utilities.formatDate(d, wbTz_(), 'dd.MM.yyyy HH:mm');
+  return wbFmtDate_(d, 'dd.MM.yyyy HH:mm');
 }
 
 function wbMaybeDate_(value) {
@@ -812,7 +867,7 @@ function wbMaybeDate_(value) {
 function wbDateKey_(value) {
   var d = wbParseDate_(value);
   if (!d) return String(value || '');
-  return Utilities.formatDate(d, wbTz_(), 'yyyy-MM-dd');
+  return wbFmtDate_(d, 'yyyy-MM-dd');
 }
 
 function wbDateColKind_(name) {
@@ -885,9 +940,46 @@ function fbsEnsureDateColumnValues_(values) {
   return out;
 }
 
+/**
+ * Быстрый путь: дописать снимок в конец или заменить строки за тот же день, если они последние.
+ * null — так нельзя (нет листа, нет колонки даты, день в середине), нужна полная запись.
+ */
+function fbsAppendStocksTail_(sheet, dataRows, log) {
+  if (!sheet || sheet.getLastRow() < 2) return null;
+  var last = sheet.getLastRow();
+  var cols = sheet.getLastColumn();
+  var first = String(sheet.getRange(1, 1).getValue() || '').toLowerCase();
+  if ((first !== 'дата' && first !== 'date') || cols < FBS_STOCKS_HEADERS.length) return null;
+
+  var snapDate = fbsNormDate_(dataRows[0][0]);
+  var days = sheet.getRange(2, 1, last - 1, 1).getValues();
+  var keep = days.length;
+  while (keep > 0 && fbsNormDate_(days[keep - 1][0]) === snapDate) keep--;
+  for (var i = 0; i < keep; i++) {
+    if (fbsNormDate_(days[i][0]) === snapDate) return null;
+  }
+
+  var seen = {};
+  var rows = [];
+  for (var r = 0; r < dataRows.length; r++) {
+    var key = fbsStockKey_(dataRows[r][0], dataRows[r][1], dataRows[r][8]);
+    if (seen[key]) continue;
+    seen[key] = true;
+    rows.push(dataRows[r]);
+  }
+  wbClearFilter_(sheet);
+  wbWriteRowsAt_(sheet, keep + 2, rows, cols);
+  wbTrimBelow_(sheet, keep + 1 + rows.length);
+  wbEnsureFilter_(sheet);
+  if (log) log.push(['Сырой файл', 'история ' + keep + ', сегодня ' + rows.length + ' (дописано)']);
+  return rows.length;
+}
+
 function fbsAppendStocksSheet_(dataRows, log) {
   if (!dataRows || !dataRows.length) return 0;
   var light = fbsSidecar_();
+  var tail = fbsAppendStocksTail_(light.getSheetByName(FBS_STOCKS_SHEET), dataRows, log);
+  if (tail !== null) return tail;
   var raw = wbReadSheetApp_(light, FBS_STOCKS_SHEET);
   if (!raw || raw.length < 2) raw = wbReadSheetApp_(fbsBook_(), FBS_STOCKS_SHEET);
   var values = fbsEnsureDateColumnValues_(raw);

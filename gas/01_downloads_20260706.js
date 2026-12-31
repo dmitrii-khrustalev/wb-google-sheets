@@ -6957,11 +6957,34 @@ function runUpdateSuppliesStatusesJob_() {
 }
 
 function clearTriggersForHandler_(handlerName) {
-  ScriptApp.getProjectTriggers().forEach(function(t) {
+  var list = null;
+  for (var a = 0; a < 3 && !list; a++) {
+    try {
+      if (a) Utilities.sleep(2000);
+      list = ScriptApp.getProjectTriggers();
+    } catch (e0) {
+      Logger.log('Список триггеров, попытка ' + (a + 1) + ': ' + e0);
+    }
+  }
+  (list || []).forEach(function(t) {
     if (t.getHandlerFunction() === handlerName) {
       try { ScriptApp.deleteTrigger(t); } catch (e) {}
     }
   });
+}
+
+/** Разовый запуск через afterMs. Служба триггеров иногда не отвечает — пробуем 3 раза. */
+function wbNewTrigger_(handlerName, afterMs) {
+  for (var a = 0; ; a++) {
+    try {
+      ScriptApp.newTrigger(handlerName).timeBased().after(afterMs).create();
+      return;
+    } catch (e) {
+      Logger.log('Триггер ' + handlerName + ', попытка ' + (a + 1) + ': ' + e);
+      if (a >= 2) throw e;
+      Utilities.sleep(3000);
+    }
+  }
 }
 
 function updateExistingSuppliesStatuses() {
@@ -7276,6 +7299,12 @@ function morningTgPending_(name) {
   morningTgSet_(n, { ok: false, pending: true, detail: '' });
 }
 
+/** Шаг ещё идёт: запоминаем, на чём он сейчас, чтобы показать это при обрыве. */
+function morningTgStage_(name, stage) {
+  if (typeof morningChainOn_ !== 'function' || !morningChainOn_()) return;
+  morningTgSet_(morningTgCanon_(name), { ok: false, pending: true, detail: String(stage || '') });
+}
+
 function morningTgPendingList_(names) {
   var i;
   for (i = 0; i < names.length; i++) morningTgPending_(names[i]);
@@ -7315,7 +7344,7 @@ function morningTgFlush_() {
       continue;
     }
     if (rec.pending) {
-      out.push('❌ ' + name + ' · не завершилась');
+      out.push('❌ ' + name + ' · не завершилась' + (rec.detail ? ', шаг: ' + rec.detail : ''));
       continue;
     }
     if (rec.ok) {
@@ -7903,6 +7932,21 @@ function runMorningChainWaitCompose_() {
   var n = Number(props.getProperty('WB_MORNING_CHAIN_WAIT_FBS') || '0');
   if (busy && n < 35) {
     props.setProperty('WB_MORNING_CHAIN_WAIT_FBS', String(n + 1));
+    try {
+      if (morningChainFbsHasTrigger_()) {
+        props.deleteProperty('WB_FBS_IDLE');
+      } else {
+        var idle = Number(props.getProperty('WB_FBS_IDLE') || '0') + 1;
+        props.setProperty('WB_FBS_IDLE', String(idle));
+        if (idle >= 2) {
+          Logger.log('Утренняя цепочка: сборка FBS без триггера, запускаем снова');
+          props.deleteProperty('WB_FBS_IDLE');
+          wbNewTrigger_('runComposeFbsJob_', 5000);
+        }
+      }
+    } catch (eIdle) {
+      Logger.log('Проверка сборки FBS: ' + eIdle);
+    }
     Logger.log('Утренняя цепочка: ждём сборку FBS, круг ' + (n + 1));
     morningChainSchedule_('runMorningChainWaitCompose_', 60 * 1000);
     return;
@@ -7943,8 +7987,8 @@ function morningChainRunStep_(name, fn) {
 }
 
 function morningChainSchedule_(handler, afterMs) {
-  if (typeof clearTriggersForHandler_ === 'function') clearTriggersForHandler_(handler);
-  ScriptApp.newTrigger(handler).timeBased().after(afterMs).create();
+  clearTriggersForHandler_(handler);
+  wbNewTrigger_(handler, afterMs);
   Logger.log('Утренняя цепочка: следующий ' + handler + ' через ' + afterMs + ' мс');
 }
 
@@ -7970,6 +8014,12 @@ function morningChainHasHandler_(name) {
   return false;
 }
 
+/** Пока остатки или сборка FBS живы, у них всегда стоит триггер: следующий шаг или страховка. */
+function morningChainFbsHasTrigger_() {
+  return morningChainHasHandler_('runFbsStocksJob_') ||
+    morningChainHasHandler_('runComposeFbsJob_');
+}
+
 function morningChainFbsBusy_() {
   var props = PropertiesService.getScriptProperties();
   if (props.getProperty('WB_FBS_COMPOSE_BUSY') === '1') return true;
@@ -7981,9 +8031,7 @@ function morningChainFbsBusy_() {
       morningChainHasHandler_('runMorningChainTick_')) {
     return true;
   }
-  return morningChainHasHandler_('runFbsStocksJob_') ||
-    morningChainHasHandler_('runComposeFbsJob_') ||
-    morningChainHasHandler_('runComposeFbsCopyJob_');
+  return morningChainFbsHasTrigger_();
 }
 
 /** Снимок фильтров: снять перед записью, вернуть в конце прогона. */

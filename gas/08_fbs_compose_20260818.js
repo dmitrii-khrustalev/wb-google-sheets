@@ -12,7 +12,7 @@
 // Сырые FBS_* и «FBS Служебное» скрываются. Пробы и неиспользуемые листы удаляются.
 //
 // Функции:
-//   composeFbsReports     — собрать рабочие листы
+//   composeFbsReports     — собрать рабочие листы (по шагам, с продолжением после обрыва)
 //   unhideRawFbsSheets    — вернуть скрытые FBS_* на экран
 //   updateFbsDaily        — ежедневное обновление: заказы → поставки → остатки
 //   setupFbsDailyTrigger  — поставить триггер на 8:00 (после updateAllReports1/2)
@@ -143,15 +143,12 @@ function updateFbsDaily() {
 }
 
 function scheduleFbsStocks_(afterMs) {
-  PropertiesService.getScriptProperties().setProperty('WB_FBS_COMPOSE_BUSY', '1');
+  var props = PropertiesService.getScriptProperties();
+  props.setProperty('WB_FBS_COMPOSE_BUSY', '1');
+  props.deleteProperty('FBS_STOCKS_TRIES');
   if (typeof morningTgPending_ === 'function') morningTgPending_('FBS остатки');
-  if (typeof clearTriggersForHandler_ === 'function') {
-    clearTriggersForHandler_('runFbsStocksJob_');
-  }
-  ScriptApp.newTrigger('runFbsStocksJob_')
-    .timeBased()
-    .after(afterMs || 20 * 1000)
-    .create();
+  clearTriggersForHandler_('runFbsStocksJob_');
+  wbNewTrigger_('runFbsStocksJob_', afterMs || 20 * 1000);
   Logger.log('FBS остатки: запуск через ' + (afterMs || 20000) + ' мс');
 }
 
@@ -171,45 +168,63 @@ function runFbsStocksJob_() {
 function runFbsStocksJobCore_() {
   var t0 = Date.now();
   var lines = [];
+  var props = PropertiesService.getScriptProperties();
+  var tries = Number(props.getProperty('FBS_STOCKS_TRIES') || '0') + 1;
+  var err = '';
   WB_SILENT_UI = true;
   try {
-    Logger.log('FBS остатки старт');
-    if (typeof morningTgPending_ === 'function') morningTgPending_('FBS остатки');
-    scheduleComposeFbs_(7 * 60 * 1000);
-    if (typeof tgWatch_ === 'function') {
-      tgWatch_(lines, 'FBS_Остатки', function() {
-        loadSellerWarehouseStocks(true);
-      }, 'FBS остатки');
+    if (tries > CMP_MAX_TRIES) {
+      err = 'запуск оборвался ' + CMP_MAX_TRIES + ' раза';
     } else {
-      loadSellerWarehouseStocks(true);
-      if (typeof morningTgNote_ === 'function') morningTgNote_(true, 'FBS остатки', '');
+      props.setProperty('FBS_STOCKS_TRIES', String(tries));
+      // Страховка: если этот запуск оборвётся по лимиту, через 7 минут начнётся новый.
+      wbNewTrigger_('runFbsStocksJob_', CMP_SAFETY_MS);
+      Logger.log('FBS остатки старт, попытка ' + tries);
+      if (typeof morningTgStage_ === 'function') morningTgStage_('FBS остатки', 'попытка ' + tries);
+      try {
+        var res = loadSellerWarehouseStocks(true);
+        if (!res || !res.added) throw new Error('снимок не записан: WB не вернул склады или остатки');
+        var info = res.added + ' строк за ' + res.date;
+        lines.push('FBS остатки: ' + info);
+        if (typeof morningTgNote_ === 'function') morningTgNote_(true, 'FBS остатки', info);
+      } catch (e) {
+        Logger.log('FBS остатки, попытка ' + tries + ': ' + e);
+        if (tries < CMP_MAX_TRIES) {
+          clearTriggersForHandler_('runFbsStocksJob_');
+          wbNewTrigger_('runFbsStocksJob_', 60 * 1000);
+          return;
+        }
+        err = String(e);
+      }
     }
+    if (err) {
+      lines.push('❌ ' + err);
+      if (typeof morningTgNote_ === 'function') morningTgNote_(false, 'FBS остатки', err);
+    }
+    props.deleteProperty('FBS_STOCKS_TRIES');
     scheduleComposeFbs_(20 * 1000);
+    clearTriggersForHandler_('runFbsStocksJob_');
     lines.push('сборка FBS: запланирована отдельно');
-    if (typeof tgSendJob_ === 'function') tgSendJob_('fbsStocks', true, lines, t0);
-  } catch (e) {
-    lines.push('❌ ' + e);
-    if (typeof morningTgNote_ === 'function') morningTgNote_(false, 'FBS остатки', String(e));
-    if (typeof tgSendJob_ === 'function') tgSendJob_('fbsStocks', false, lines, t0);
-    scheduleComposeFbs_(20 * 1000);
+    if (typeof tgSendJob_ === 'function') tgSendJob_('fbsStocks', !err, lines, t0);
   } finally {
     WB_SILENT_UI = false;
   }
 }
 
+/** Новая сборка с первого шага. */
 function scheduleComposeFbs_(afterMs) {
-  PropertiesService.getScriptProperties().setProperty('WB_FBS_COMPOSE_BUSY', '1');
+  var props = PropertiesService.getScriptProperties();
+  props.setProperty('WB_FBS_COMPOSE_BUSY', '1');
+  props.deleteProperty('FBS_COMPOSE_STATE');
   if (typeof morningTgPending_ === 'function') morningTgPending_('Сборка FBS');
-  PropertiesService.getScriptProperties().deleteProperty('FBS_COMPOSE_COPY_IDX');
-  if (typeof clearTriggersForHandler_ === 'function') {
-    clearTriggersForHandler_('runComposeFbsJob_');
-    clearTriggersForHandler_('runComposeFbsCopyJob_');
-  }
-  ScriptApp.newTrigger('runComposeFbsJob_')
-    .timeBased()
-    .after(afterMs || 20 * 1000)
-    .create();
-  Logger.log('FBS сборка: запуск через ' + (afterMs || 20000) + ' мс');
+  cmpScheduleNext_(afterMs || 20 * 1000);
+}
+
+/** Следующий запуск сборки; продолжит с сохранённого шага. */
+function cmpScheduleNext_(afterMs) {
+  clearTriggersForHandler_('runComposeFbsJob_');
+  wbNewTrigger_('runComposeFbsJob_', afterMs);
+  Logger.log('FBS сборка: запуск через ' + afterMs + ' мс');
 }
 
 function runComposeFbsJob_() {
@@ -227,94 +242,240 @@ function runComposeFbsJob_() {
 
 function runComposeFbsJobCore_() {
   WB_SILENT_UI = true;
-  var props = PropertiesService.getScriptProperties();
-  props.setProperty('WB_FBS_COMPOSE_BUSY', '1');
-  props.setProperty('WB_FBS_COMPOSE_RUN', '1');
   try {
-    Logger.log('FBS сборка старт (сырой файл)');
-    composeFbsReports(true);
-  } catch (e) {
-    props.deleteProperty('WB_FBS_COMPOSE_BUSY');
-    props.deleteProperty('WB_FBS_COMPOSE_RUN');
-    if (typeof morningTgNote_ === 'function') morningTgNote_(false, 'Сборка FBS', String(e));
-    if (typeof tgSendJob_ === 'function') {
-      tgSendJob_('composeFbsReports', false, ['❌ ' + e], Date.now());
-    }
+    cmpRunSteps_();
   } finally {
     WB_SILENT_UI = false;
   }
 }
 
-function scheduleComposeFbsCopy_() {
-  if (typeof clearTriggersForHandler_ === 'function') {
-    clearTriggersForHandler_('runComposeFbsCopyJob_');
-  }
-  ScriptApp.newTrigger('runComposeFbsCopyJob_')
-    .timeBased()
-    .after(20 * 1000)
-    .create();
-  Logger.log('FBS копия в главную: через ~20 сек');
-}
+// --------------------------------------------
+// Сборка по шагам. После каждого шага место сохраняется в FBS_COMPOSE_STATE.
+// Обрыв запуска: через 7 минут страховочный триггер продолжает с того же шага.
+// Шаг, который не прошёл 3 раза, пропускаем и называем в итоге, остальные листы доезжают.
+// --------------------------------------------
+var CMP_MAX_TRIES = 3;
+var CMP_SAFETY_MS = 7 * 60 * 1000;
+var CMP_BUDGET_MS = 2.5 * 60 * 1000;
 
-function runComposeFbsCopyJob_() {
-  if (typeof clearTriggersForHandler_ === 'function') {
-    clearTriggersForHandler_('runComposeFbsCopyJob_');
-  }
-  var props = PropertiesService.getScriptProperties();
+function cmpSteps_() {
+  var steps = [
+    { id: 'prepare', title: 'подготовка' },
+    { id: 'supplies', title: 'поставки' },
+    { id: 'orders', title: 'заказы' },
+    { id: 'composition', title: 'состав поставок' },
+    { id: 'stocks', title: 'остатки' },
+    { id: 'refs', title: 'склады и офисы' },
+    { id: 'service', title: 'служебный лист' }
+  ];
   var names = CMP_VISIBLE.concat(['FBS Служебное']);
-  var idx = Number(props.getProperty('FBS_COMPOSE_COPY_IDX') || '0');
-  var t0 = Date.now();
-  if (idx >= names.length) {
-    composeFbsCopyFinish_(props, t0);
-    return;
+  for (var i = 0; i < names.length; i++) {
+    steps.push({ id: 'copy', sheet: names[i], title: 'копия «' + names[i] + '»' });
   }
-  ScriptApp.newTrigger('runComposeFbsCopyJob_').timeBased().after(7 * 60 * 1000).create();
-  var light = fbsSidecar_();
-  var dest = fbsBook_();
-  var MAX = 3.5 * 60 * 1000;
-  var started = idx;
+  steps.push({ id: 'finish', title: 'фильтры' });
+  return steps;
+}
+
+function cmpStateNew_() {
+  return { step: 0, tries: 0, running: false, startedMs: Date.now(), failed: [], info: {}, log: [['Шаг', 'Результат']] };
+}
+
+function cmpStateLoad_() {
   try {
-    while (idx < names.length) {
-      if (idx > started && Date.now() - t0 > MAX) {
-        props.setProperty('FBS_COMPOSE_COPY_IDX', String(idx));
-        if (typeof clearTriggersForHandler_ === 'function') {
-          clearTriggersForHandler_('runComposeFbsCopyJob_');
-        }
-        ScriptApp.newTrigger('runComposeFbsCopyJob_').timeBased().after(20 * 1000).create();
-        Logger.log('FBS копия: пауза, следующий ' + names[idx]);
-        return;
-      }
-      props.setProperty('FBS_COMPOSE_COPY_IDX', String(idx));
-      Logger.log('FBS копия листа ' + names[idx]);
-      wbCopySheetTo_(light, names[idx], dest, null);
-      idx++;
-    }
-    composeFbsCopyFinish_(props, t0);
+    var raw = PropertiesService.getScriptProperties().getProperty('FBS_COMPOSE_STATE');
+    return raw ? JSON.parse(raw) : null;
   } catch (e) {
-    Logger.log('FBS копия: ' + e);
-    props.deleteProperty('WB_FBS_COMPOSE_BUSY');
-    props.deleteProperty('WB_FBS_COMPOSE_RUN');
-    if (typeof morningTgNote_ === 'function') morningTgNote_(false, 'Сборка FBS', String(e));
-    if (typeof tgSendJob_ === 'function') {
-      tgSendJob_('composeFbsReports', false, ['❌ копия в главную: ' + e], t0);
-    }
+    return null;
   }
 }
 
-function composeFbsCopyFinish_(props, t0) {
-  if (typeof clearTriggersForHandler_ === 'function') {
-    clearTriggersForHandler_('runComposeFbsCopyJob_');
+function cmpStateSave_(st) {
+  // Свойство вмещает 9 КБ, кириллица занимает по 2 байта.
+  while (JSON.stringify(st).length > 4000 && st.log.length > 1) st.log.splice(1, 1);
+  PropertiesService.getScriptProperties().setProperty('FBS_COMPOSE_STATE', JSON.stringify(st));
+}
+
+/** true — сборка закончена, false — продолжится отдельным запуском. */
+function cmpRunSteps_() {
+  var props = PropertiesService.getScriptProperties();
+  var steps = cmpSteps_();
+  var st = cmpStateLoad_() || cmpStateNew_();
+  var t0 = Date.now();
+  var ctx = {};
+  var first = true;
+
+  props.setProperty('WB_FBS_COMPOSE_BUSY', '1');
+  props.setProperty('WB_FBS_COMPOSE_RUN', '1');
+  if (st.running) cmpStepFailed_(st, steps, 'запуск оборвался');
+  st.running = true;
+  cmpStateSave_(st);
+  cmpScheduleNext_(CMP_SAFETY_MS);
+
+  while (st.step < steps.length) {
+    if (!first && Date.now() - t0 > CMP_BUDGET_MS) {
+      st.running = false;
+      cmpStateSave_(st);
+      cmpScheduleNext_(20 * 1000);
+      return false;
+    }
+    first = false;
+    var step = steps[st.step];
+    if (typeof morningTgStage_ === 'function') morningTgStage_('Сборка FBS', step.title);
+    var ts = Date.now();
+    try {
+      cmpDoStep_(step, st, ctx);
+      SpreadsheetApp.flush();
+      Logger.log('FBS сборка: ' + step.title + ', мс: ' + (Date.now() - ts));
+      st.step++;
+      st.tries = 0;
+      cmpStateSave_(st);
+    } catch (e) {
+      Logger.log('FBS сборка: ' + step.title + ': ' + e);
+      var skipped = cmpStepFailed_(st, steps, String(e));
+      cmpStateSave_(st);
+      if (!skipped) {
+        st.running = false;
+        cmpStateSave_(st);
+        cmpScheduleNext_(60 * 1000);
+        return false;
+      }
+    }
   }
-  props.deleteProperty('FBS_COMPOSE_COPY_IDX');
-  try { cmpHideRaw_(fbsBook_(), null); } catch (eH) {}
-  try { wbEnsureFbsFilters_(fbsBook_(), null); } catch (eF) {}
+  cmpDone_(st);
+  return true;
+}
+
+/** Считает неудачу шага. true — попытки кончились, шаг пропущен. */
+function cmpStepFailed_(st, steps, reason) {
+  st.tries = (st.tries || 0) + 1;
+  if (st.tries < CMP_MAX_TRIES || st.step >= steps.length) return false;
+  st.failed.push(steps[st.step].title + ' (' + String(reason).substring(0, 150) + ')');
+  st.step++;
+  st.tries = 0;
+  return true;
+}
+
+function cmpDone_(st) {
+  var props = PropertiesService.getScriptProperties();
+  var ok = !st.failed.length;
+  var detail = ok
+    ? 'заказы ' + (st.info.orders || 0) + ', поставки ' + (st.info.supplies || 0) + ', остатки за ' + (st.info.stocksDay || '—')
+    : 'не прошло: ' + st.failed.join('; ');
+  if (typeof morningTgNote_ === 'function') morningTgNote_(ok, 'Сборка FBS', detail);
+  props.deleteProperty('FBS_COMPOSE_STATE');
   props.deleteProperty('WB_FBS_COMPOSE_BUSY');
   props.deleteProperty('WB_FBS_COMPOSE_RUN');
-  Logger.log('FBS копия: все листы в главной');
-  if (typeof morningTgNote_ === 'function') morningTgNote_(true, 'Сборка FBS', '');
+  clearTriggersForHandler_('runComposeFbsJob_');
+  Logger.log('FBS сборка: ' + detail);
   if (typeof tgSendJob_ === 'function') {
-    tgSendJob_('composeFbsReports', true, ['Сборка FBS: листы скопированы в главную книгу'], t0);
+    tgSendJob_('composeFbsReports', ok, [(ok ? '' : '❌ ') + detail], st.startedMs);
   }
+}
+
+function cmpDoStep_(step, st, ctx) {
+  var ss = ctx.ss || (ctx.ss = fbsSidecar_());
+  var log = st.log;
+
+  // В новом запуске таблицы собираются заново, в журнал второй раз не пишем.
+  function supplies(lg) { return ctx.supplies || (ctx.supplies = cmpBuildSupplies_(ss, lg || [])); }
+  function orders(lg) { return ctx.orders || (ctx.orders = cmpBuildOrders_(ss, lg || [])); }
+  function write(name, rows, calc) {
+    if (!rows || rows.length < 2) {
+      log.push([name, 'нет данных — лист не писали']);
+      return;
+    }
+    cmpWrite_(ss, name, rows, log);
+    if (calc) cmpFormatOrderCalcCols_(ss, name);
+  }
+
+  if (step.id === 'prepare') {
+    log.push(['Источник', ss.getUrl()]);
+    if (typeof renameWbColumnHeaders_ === 'function') {
+      try { renameWbColumnHeaders_(ss); } catch (eRen) {}
+    }
+    cmpDropJunk_(ss, log);
+  } else if (step.id === 'supplies') {
+    write('FBS Поставки', supplies(log), false);
+    st.info.supplies = supplies().length - 1;
+  } else if (step.id === 'orders') {
+    write('FBS Заказы', orders(log), true);
+    st.info.orders = orders().length - 1;
+  } else if (step.id === 'composition') {
+    write('FBS Поставка_состав', cmpBuildComposition_(ss, supplies(), orders(), log), true);
+  } else if (step.id === 'stocks') {
+    st.info.stocksDay = cmpSyncStocks_(ss, log);
+  } else if (step.id === 'refs') {
+    write('FBS Склады', cmpReadTable_(ss, ['FBS_Склады']), false);
+    write('FBS Офисы', cmpReadTable_(ss, ['FBS_Офисы']), false);
+  } else if (step.id === 'service') {
+    cmpWrite_(ss, 'FBS Служебное', cmpBuildService_(ss, log.concat(st.failed.map(function(f) { return ['Не прошло', f]; }))), null);
+  } else if (step.id === 'copy') {
+    if (!wbCopySheetTo_(ss, step.sheet, fbsBook_(), null)) throw new Error('лист не скопирован в главную книгу');
+  } else if (step.id === 'finish') {
+    try { cmpHideRaw_(fbsBook_(), null); } catch (eH) {}
+    try { wbEnsureFbsFilters_(fbsBook_(), null); } catch (eF) {}
+  }
+}
+
+/** Ключи дней (yyyy-MM-dd) из первой колонки. */
+function cmpDayKeys_(sheet, rows) {
+  return sheet.getRange(2, 1, rows, 1).getValues().map(function(r) { return wbDateKey_(r[0]); });
+}
+
+/**
+ * «FBS Остатки»: дописывает только то, чего на рабочем листе ещё нет, последний день обновляет.
+ * Строки листа идут в том же порядке, что и в сыром FBS_Остатки.
+ * Возвращает дату последнего снимка (dd.MM.yyyy).
+ */
+function cmpSyncStocks_(ss, log) {
+  var name = 'FBS Остатки';
+  var raw = ss.getSheetByName('FBS_Остатки');
+  if (!raw || raw.getLastRow() < 2) {
+    log.push([name, 'нет данных — лист не писали']);
+    return '';
+  }
+  var rawRows = raw.getLastRow() - 1;
+  var rawCols = raw.getLastColumn();
+  var rawHead = raw.getRange(1, 1, 1, rawCols).getValues()[0];
+  var rawDays = cmpDayKeys_(raw, rawRows);
+  var lastDay = rawDays[rawRows - 1];
+  var dayText = lastDay.split('-').reverse().join('.');
+
+  var head = cmpEnrichStocks_(ss, [rawHead, []], null)[0];
+  if (typeof wbMapHeaders_ === 'function') head = wbMapHeaders_(head, name);
+
+  var work = ss.getSheetByName(name);
+  var start = 0;
+  if (work && work.getLastRow() > 1 && work.getLastColumn() === head.length) {
+    var workHead = work.getRange(1, 1, 1, head.length).getValues()[0];
+    if (workHead.join('|') === head.join('|')) {
+      var workDays = cmpDayKeys_(work, work.getLastRow() - 1);
+      while (start < rawRows && start < workDays.length && rawDays[start] === workDays[start]) start++;
+      var dayStart = rawRows - 1;
+      while (dayStart > 0 && rawDays[dayStart - 1] === lastDay) dayStart--;
+      if (dayStart < start) start = dayStart;
+    }
+  }
+
+  var part = raw.getRange(start + 2, 1, rawRows - start, rawCols).getValues();
+  var table = cmpEnrichStocks_(ss, [rawHead].concat(part), null);
+  if (!start) {
+    cmpWrite_(ss, name, table, log);
+    cmpFormatOrderCalcCols_(ss, name);
+  } else {
+    var rows = wbFormatSheetDates_(table).slice(1);
+    wbClearFilter_(work);
+    wbWriteRowsAt_(work, start + 2, rows, head.length);
+    wbTrimBelow_(work, rawRows + 1);
+    work.getRange(start + 2, 1, rows.length, 1).setNumberFormat('dd.mm.yyyy');
+    ['Вес, кг за 1 шт', 'Вес, кг за 1 шт сумма'].forEach(function(h) {
+      var c = head.indexOf(h);
+      if (c >= 0) work.getRange(start + 2, c + 1, rows.length, 1).setNumberFormat('#,##0.00');
+    });
+    wbEnsureFilter_(work);
+  }
+  log.push([name, 'история ' + rawRows + ' строк, записано ' + (rawRows - start) + ', последний день ' + dayText]);
+  return dayText;
 }
 
 function setupFbsDailyTrigger() {
@@ -335,65 +496,14 @@ function setupFbsDailyTrigger() {
 }
 
 function composeFbsReports(silent) {
-  var ss = fbsSidecar_();
-  if (typeof renameWbColumnHeaders_ === 'function') {
-    try { renameWbColumnHeaders_(ss); } catch (eRen) {}
-  }
-  var log = [];
-  log.push(['Шаг', 'Результат']);
-  log.push(['Источник', ss.getUrl()]);
-  cmpDropJunk_(ss, log);
-
-  var supplies = cmpBuildSupplies_(ss, log);
-  var orders = cmpBuildOrders_(ss, log);
-  var composition = cmpBuildComposition_(ss, supplies, orders, log);
-  var stocks = cmpReadTable_(ss, ['FBS_Остатки']);
-  var warehouses = cmpReadTable_(ss, ['FBS_Склады']);
-  var offices = cmpReadTable_(ss, ['FBS_Офисы']);
-
-  if (supplies.length > 1) cmpWrite_(ss, 'FBS Поставки', supplies, log);
-  else log.push(['FBS Поставки', 'нет данных — лист не писали']);
-
-  if (orders.length > 1) {
-    cmpWrite_(ss, 'FBS Заказы', orders, log);
-    cmpFormatOrderCalcCols_(ss, 'FBS Заказы');
-  } else {
-    log.push(['FBS Заказы', 'нет данных — лист не писали']);
-  }
-
-  if (composition.length > 1) {
-    cmpWrite_(ss, 'FBS Поставка_состав', composition, log);
-    cmpFormatOrderCalcCols_(ss, 'FBS Поставка_состав');
-  } else {
-    log.push(['FBS Поставка_состав', 'нет данных — лист не писали']);
-  }
-
-  if (stocks && stocks.length > 1) {
-    stocks = cmpEnrichStocks_(ss, stocks, log);
-    cmpWrite_(ss, 'FBS Остатки', stocks, log);
-    cmpFormatOrderCalcCols_(ss, 'FBS Остатки');
-    log.push(['FBS Остатки', 'история ' + (stocks.length - 1) + ' строк']);
-  }
-  if (warehouses && warehouses.length > 1) cmpWrite_(ss, 'FBS Склады', warehouses, log);
-  if (offices && offices.length > 1) cmpWrite_(ss, 'FBS Офисы', offices, log);
-
-  var service = cmpBuildService_(ss, log);
-  cmpWrite_(ss, 'FBS Служебное', service, log);
-  cmpHideRaw_(ss, log);
-  try { wbEnsureFbsFilters_(ss, log); } catch (e) {
-    log.push(['Фильтры', String(e)]);
-  }
-  scheduleComposeFbsCopy_();
-  var url = ss.getUrl();
-  Logger.log(log.map(function(r) { return r.join('\t'); }).join('\n'));
+  PropertiesService.getScriptProperties().deleteProperty('FBS_COMPOSE_STATE');
+  var done = cmpRunSteps_();
+  var url = fbsSidecar_().getUrl();
   if (!silent) {
     try {
-      SpreadsheetApp.getUi().alert(
-        'Собрано в сырой файл FBS. Копия в главную книгу через ~20 сек.\n' +
-        'Поставки ' + Math.max(0, supplies.length - 1) +
-        ', заказы ' + Math.max(0, orders.length - 1) +
-        ', состав ' + Math.max(0, composition.length - 1) + '.\n\n' + url
-      );
+      SpreadsheetApp.getUi().alert(done
+        ? 'Сборка FBS закончена, листы в главной книге обновлены.'
+        : 'Сборка FBS идёт по шагам и закончится сама через несколько минут.');
     } catch (e) {
       Logger.log('UI недоступен: ' + e);
     }
@@ -729,7 +839,9 @@ function cmpObjToRow_(obj, cols) {
   return row;
 }
 
+var CMP_CALC_CACHE_ = null;
 function cmpLoadOrderCalcMaps_(ss) {
+  if (CMP_CALC_CACHE_) return CMP_CALC_CACHE_;
   var main = ss;
   try { main = SpreadsheetApp.getActiveSpreadsheet() || ss; } catch (e) {}
   var maps = {
@@ -742,6 +854,7 @@ function cmpLoadOrderCalcMaps_(ss) {
   };
 
   var products = cmpReadSheetValues_(main, 'Товары');
+  if (products.length < 2) throw new Error('не прочитан лист «Товары»');
   if (products.length > 1) {
     var pH = products[0];
     var nmCol = cmpHeaderIndex_(pH, ['nmID', 'nmId', 'nm_id', 'Артикул WB'], 0);
@@ -754,6 +867,7 @@ function cmpLoadOrderCalcMaps_(ss) {
   }
 
   var weights = cmpReadSheetValues_(main, 'Товар+Вес');
+  if (weights.length < 2) throw new Error('не прочитан лист «Товар+Вес»');
   if (weights.length > 1) {
     var wH = weights[0];
     var artWCol = cmpHeaderIndex_(wH, ['Артикул', 'артикул'], 0);
@@ -804,6 +918,7 @@ function cmpLoadOrderCalcMaps_(ss) {
     };
   }
 
+  CMP_CALC_CACHE_ = maps;
   return maps;
 }
 
